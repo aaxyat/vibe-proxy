@@ -41,7 +41,8 @@ case ":${PATH}:" in
   *) printf '\033[1;33mnote:\033[0m %s is not on your PATH — add it:\n  export PATH="%s:$PATH"\n' "${BIN_DIR}" "${BIN_DIR}" ;;
 esac
 
-if [ -t 0 ] && [ -t 1 ]; then
+# `curl | bash` 는 stdin 이 파이프라서 stdout TTY 여부로 판정한다
+if [ -t 1 ]; then
   info "installing the systemd service"
   "${BIN}" install "$@"
   printf '\n'
