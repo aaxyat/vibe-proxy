@@ -95,6 +95,15 @@ fn load_key() -> Option<String> {
 // ---------------------------------------------------------------------------
 
 fn main() {
+    // SIGPIPE 를 기본 동작으로 되돌린다 — `vibe-proxy state | head` 처럼 출력 파이프가
+    // 닫히는 경우 println! 이 panic(Broken pipe)으로 죽는 대신 조용히 끝나게.
+    #[cfg(unix)]
+    unsafe {
+        extern "C" {
+            fn signal(signum: i32, handler: usize) -> usize;
+        }
+        signal(13 /* SIGPIPE */, 0 /* SIG_DFL */);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         None | Some("run") => run_proxy(if args.is_empty() { &[] } else { &args[1..] }),
