@@ -844,6 +844,20 @@ fn run_proxy(args: &[String]) {
 
     let listener = match TcpListener::bind((host.as_str(), port)) {
         Ok(l) => l,
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            eprintln!("vibe-proxy bind {}:{} failed: address already in use", host, port);
+            if service_active() {
+                eprintln!("\nthe vibe-proxy service is already running — nothing to do.");
+                eprintln!("  status : vibe-proxy state");
+                eprintln!("  stop   : vibe-proxy off");
+                eprintln!("  second instance: vibe-proxy run --port 8789");
+            } else {
+                eprintln!("\nanother process is using this port. find it:");
+                eprintln!("  ss -tlnp | grep :{}", port);
+                eprintln!("or run on a different port: vibe-proxy run --port 8789");
+            }
+            std::process::exit(1);
+        }
         Err(e) => {
             eprintln!("vibe-proxy bind {}:{} failed: {}", host, port, e);
             std::process::exit(1);
