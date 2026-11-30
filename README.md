@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/logo.svg" width="150" alt="vibe-proxy logo" />
+<img src="docs/logo.png" width="150" alt="vibe-proxy logo" />
 
 # vibe-proxy
 
