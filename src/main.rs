@@ -25,6 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const REPO: &str = "pinion05/vibe-proxy";
 const HEAD_CAP: usize = 64 * 1024;
 const BODY_CAP: u64 = 64 * 1024 * 1024;
 const STACK_SIZE: usize = 256 * 1024;
@@ -99,9 +100,10 @@ fn main() {
         None | Some("run") => run_proxy(if args.is_empty() { &[] } else { &args[1..] }),
         Some("install") => cmd_install(&args[1..]),
         Some("uninstall") => cmd_uninstall(&args[1..]),
+        Some("update") => cmd_update(&args[1..]),
         Some("on") => cmd_on(),
         Some("off") => cmd_off(),
-        Some("status") => cmd_status(),
+        Some("state") | Some("status") => cmd_state(),
         Some("login") => cmd_login(&args[1..]),
         Some("help") | Some("-h") | Some("--help") => {
             print_usage();
@@ -125,9 +127,12 @@ USAGE
     vibe-proxy run    [--host HOST] [--port PORT]   run the proxy (default)
     vibe-proxy install [--host HOST] [--port PORT] [--no-start]
                                                     install as a systemd user service
-    vibe-proxy on | off | status                    service control
+                                                    (re-run keeps your existing host/port)
+    vibe-proxy update [--check]                     self-update from GitHub releases
+    vibe-proxy on | off | state                     service control and full state
     vibe-proxy login [--key KEY]                    store your Vibe API key
-    vibe-proxy uninstall [--purge]                  remove the service (and key)
+    vibe-proxy uninstall [--purge]                  remove the service (and key, config,
+                                                    binary with --purge)
 
 ENV
     PORT                 listen port (default 8788)
@@ -203,9 +208,36 @@ fn binary_path() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("vibe-proxy"))
 }
 
+/// 유닛 파일에서 Environment=KEY=VALUE 값을 꺼낸다(재설치 시 기존 설정 승계용).
+fn unit_env(text: &str, key: &str) -> Option<String> {
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("Environment=") {
+            if let Some((k, v)) = rest.split_once('=') {
+                if k == key {
+                    return Some(v.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn service_active() -> bool {
+    matches!(
+        systemctl(&["--user", "is-active", SERVICE_NAME]),
+        Some(o) if o.status.success()
+    )
+}
+
 fn cmd_install(args: &[String]) {
-    let host = flag_value(args, "--host").unwrap_or_else(|| "127.0.0.1".into());
-    let port = flag_value(args, "--port").unwrap_or_else(|| "8788".into());
+    // 재실행 시 기존 host/port 를 물려받는다(명시적 플래그가 우선) — 반복 설치가 안전한 갱신
+    let existing_unit = std::fs::read_to_string(unit_path()).ok();
+    let host = flag_value(args, "--host")
+        .or_else(|| existing_unit.as_deref().and_then(|t| unit_env(t, "VIBE_PROXY_HOST")))
+        .unwrap_or_else(|| "127.0.0.1".into());
+    let port = flag_value(args, "--port")
+        .or_else(|| existing_unit.as_deref().and_then(|t| unit_env(t, "PORT")))
+        .unwrap_or_else(|| "8788".into());
     let no_start = has_flag(args, "--no-start");
 
     let exe = binary_path();
@@ -215,17 +247,25 @@ fn cmd_install(args: &[String]) {
         host,
         port
     );
-    let dir = unit_path().parent().unwrap().to_path_buf();
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        eprintln!("failed to create {}: {}", dir.display(), e);
-        std::process::exit(1);
-    }
-    if let Err(e) = std::fs::write(unit_path(), unit) {
-        eprintln!("failed to write {}: {}", unit_path().display(), e);
-        std::process::exit(1);
+    let unchanged = existing_unit.as_deref() == Some(unit.as_str());
+    if !unchanged {
+        let dir = unit_path().parent().unwrap().to_path_buf();
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            eprintln!("failed to create {}: {}", dir.display(), e);
+            std::process::exit(1);
+        }
+        if let Err(e) = std::fs::write(unit_path(), unit) {
+            eprintln!("failed to write {}: {}", unit_path().display(), e);
+            std::process::exit(1);
+        }
     }
     let _ = std::fs::create_dir_all(config_dir());
-    println!("✓ unit written: {}", unit_path().display());
+    println!(
+        "✓ unit {} ({}:{})",
+        if unchanged { "unchanged" } else { "written" },
+        host,
+        port
+    );
 
     if systemctl(&["--user", "daemon-reload"]).is_none() {
         eprintln!("systemctl not available — start manually: vibe-proxy run");
@@ -235,11 +275,22 @@ fn cmd_install(args: &[String]) {
     if no_start {
         println!("✓ service enabled (start later with: vibe-proxy on)");
     } else {
-        let _ = systemctl(&["--user", "restart", SERVICE_NAME]);
-        println!("✓ service installed and started (vibe-proxy status)");
+        match systemctl(&["--user", "restart", SERVICE_NAME]) {
+            Some(o) if o.status.success() => println!("✓ service installed and started"),
+            Some(o) => {
+                eprintln!("⚠ service start failed: {}", String::from_utf8_lossy(&o.stderr).trim());
+                eprintln!("  hint: headless/SSH 세션이면 user bus 경로를 확인할 것:");
+                eprintln!("        export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{}/bus", libc_uid());
+            }
+            None => {}
+        }
     }
     println!();
-    println!("next: vibe-proxy login   # store your Vibe API key");
+    if load_key().is_some() {
+        println!("✓ key: configured");
+    } else {
+        println!("next: vibe-proxy login   # store your Vibe API key");
+    }
     println!(
         "tip: to keep it running across reboots without being logged in,\n     run: loginctl enable-linger $USER"
     );
@@ -281,21 +332,351 @@ fn cmd_off() {
 }
 
 fn cmd_status() {
-    let active = matches!(
-        systemctl(&["--user", "is-active", SERVICE_NAME]),
-        Some(o) if o.status.success()
+    cmd_state();
+}
+
+/// 종합 상태: 버전·서비스·메모리·리슨·키·경로·최근 로그.
+fn cmd_state() {
+    println!("vibe-proxy {}", VERSION);
+
+    let mut active_state = String::new();
+    let mut sub_state = String::new();
+    let mut memory: Option<u64> = None;
+    let mut since = String::new();
+    if let Some(o) = systemctl(&[
+        "--user",
+        "show",
+        SERVICE_NAME,
+        "-p",
+        "ActiveState",
+        "-p",
+        "SubState",
+        "-p",
+        "MemoryCurrent",
+        "-p",
+        "ActiveEnterTimestamp",
+    ]) {
+        for line in String::from_utf8_lossy(&o.stdout).lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                match k {
+                    "ActiveState" => active_state = v.to_string(),
+                    "SubState" => sub_state = v.to_string(),
+                    "MemoryCurrent" => memory = v.parse().ok(),
+                    "ActiveEnterTimestamp" => since = v.to_string(),
+                    _ => {}
+                }
+            }
+        }
+    }
+    let active = active_state == "active";
+    let mem = match memory {
+        Some(b) => format!("{:.1} MB", b as f64 / 1_048_576.0),
+        None => "—".to_string(),
+    };
+    println!(
+        "service  : {}{}{}",
+        if active { "active" } else { "inactive" },
+        if !sub_state.is_empty() && sub_state != "dead" { format!(" ({})", sub_state) } else { String::new() },
+        if active { format!("   since {}   memory {}", since, mem) } else { String::new() }
     );
-    println!("service : {}", if active { "active" } else { "inactive" });
-    let port = std::env::var("PORT").unwrap_or_else(|_| "8788".into());
+
+    let unit = std::fs::read_to_string(unit_path()).ok();
+    let host = unit
+        .as_deref()
+        .and_then(|t| unit_env(t, "VIBE_PROXY_HOST"))
+        .unwrap_or_else(|| "127.0.0.1".into());
+    let port = unit
+        .as_deref()
+        .and_then(|t| unit_env(t, "PORT"))
+        .unwrap_or_else(|| "8788".into());
     let listening = TcpStream::connect(("127.0.0.1", port.parse::<u16>().unwrap_or(8788)))
         .map(|_| true)
         .unwrap_or(false);
-    println!("listen  : {}", if listening { format!("127.0.0.1:{}", port) } else { "—".to_string() });
     println!(
-        "key     : {}",
-        if key_file_path().exists() { "configured" } else { "not set (vibe-proxy login)" }
+        "listen   : {}:{}{}",
+        host,
+        port,
+        if listening { "   (reachable)" } else { "" }
     );
-    println!("upstream: {}", std::env::var("VIBE_PROXY_UPSTREAM").unwrap_or_else(|_| "https://api.mistral.ai".into()));
+    match load_key() {
+        Some(k) => {
+            let tail: String = k.chars().skip(k.len().saturating_sub(4)).collect();
+            println!("key      : configured (…{})", tail);
+        }
+        None => println!("key      : not set (vibe-proxy login)"),
+    }
+    println!(
+        "upstream : {}",
+        std::env::var("VIBE_PROXY_UPSTREAM").unwrap_or_else(|_| "https://api.mistral.ai".into())
+    );
+    println!("binary   : {}", binary_path().display());
+    println!("unit     : {}", unit_path().display());
+    println!("key file : {}", key_file_path().display());
+    if let Some(o) = std::process::Command::new("journalctl")
+        .args(["--user", "-u", "vibe-proxy", "-n", "3", "--no-pager", "-o", "cat"])
+        .output()
+        .ok()
+    {
+        let stdout_str = String::from_utf8_lossy(&o.stdout);
+        let logs: Vec<&str> = stdout_str
+            .lines()
+            .filter(|l| !l.is_empty())
+            .collect();
+        if !logs.is_empty() {
+            println!("last log :");
+            for l in logs {
+                println!("  {}", l);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// update (자기 자신을 GitHub latest 로 교체 — 의존성 0: 프록시의 TLS 스택 재사용)
+// ---------------------------------------------------------------------------
+
+fn asset_name() -> Option<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => Some("vibe-proxy-x86_64-linux"),
+        ("linux", "aarch64") => Some("vibe-proxy-aarch64-linux"),
+        ("macos", "x86_64") => Some("vibe-proxy-x86_64-macos"),
+        ("macos", "aarch64") => Some("vibe-proxy-aarch64-macos"),
+        _ => None,
+    }
+}
+
+fn split_url(url: &str) -> std::io::Result<(String, String, String)> {
+    // (origin, host:port, path)
+    let (scheme, rest) = url
+        .split_once("://")
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad url"))?;
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let origin = format!("{}://{}", scheme, host);
+    let path = if path.is_empty() { "/".to_string() } else { format!("/{}", path) };
+    Ok((origin, host.to_string(), path))
+}
+
+fn resolve_location(base: &str, loc: &str) -> String {
+    if loc.contains("://") {
+        return loc.to_string();
+    }
+    match base.split_once("://") {
+        Some((scheme, rest)) => {
+            let host = rest.split('/').next().unwrap_or("");
+            format!("{}://{}{}", scheme, host, if loc.starts_with('/') { loc.to_string() } else { format!("/{}", loc) })
+        }
+        None => loc.to_string(),
+    }
+}
+
+/// 최소한의 HTTPS GET(리다이렉트 추적). 프로세스 외부 프로그램 없이 코어의 rustls 스택 재사용.
+fn http_get(url: &str) -> std::io::Result<(u16, Vec<u8>)> {
+    let mut current = url.to_string();
+    for _ in 0..6 {
+        let (origin, host, path) = split_url(&current)?;
+        let mut stream: Box<dyn ReadWrite> = connect_upstream(&origin)?;
+        let req = format!(
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: vibe-proxy/{}\r\nAccept: application/octet-stream, application/vnd.github+json, application/json\r\nConnection: close\r\n\r\n",
+            path, host, VERSION
+        );
+        stream.write_all(req.as_bytes())?;
+        stream.flush()?;
+        let mut ureader = BufReader::with_capacity(16384, stream);
+        let status_line = read_line_capped(&mut ureader, HEAD_CAP)?;
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(502);
+        let mut uheaders: Vec<(String, String)> = Vec::new();
+        loop {
+            let hl = read_line_capped(&mut ureader, HEAD_CAP)?;
+            if hl.is_empty() {
+                break;
+            }
+            let hl = hl.trim_end_matches(['\r', '\n']);
+            if hl.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = hl.split_once(':') {
+                uheaders.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+            }
+        }
+        let ucl = header_get(&uheaders, "content-length").and_then(|v| v.parse::<u64>().ok());
+        let uchunked = header_get(&uheaders, "transfer-encoding")
+            .map(|v| v.to_ascii_lowercase().contains("chunked"))
+            .unwrap_or(false);
+        let body = read_body_full(&mut ureader, ucl, uchunked)?;
+        if (300..400).contains(&status) {
+            if let Some((_, loc)) = uheaders.iter().find(|(k, _)| k == "location") {
+                current = resolve_location(&current, loc);
+                continue;
+            }
+        }
+        return Ok((status, body));
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::Other, "too many redirects"))
+}
+
+fn read_body_full(
+    ureader: &mut impl BufRead,
+    ucl: Option<u64>,
+    uchunked: bool,
+) -> std::io::Result<Vec<u8>> {
+    const GET_CAP: u64 = 128 * 1024 * 1024;
+    let mut body = Vec::new();
+    let mut buf = vec![0u8; 16384];
+    if let Some(cl) = ucl {
+        if cl > GET_CAP {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "too large"));
+        }
+        body.resize(cl as usize, 0);
+        ureader.read_exact(&mut body)?;
+    } else if uchunked {
+        loop {
+            let szline = read_line_capped(ureader, 1024)?;
+            let sz = usize::from_str_radix(
+                szline
+                    .trim_end_matches(['\r', '\n'])
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim(),
+                16,
+            )
+            .unwrap_or(0);
+            if sz == 0 {
+                break;
+            }
+            if body.len() as u64 + sz as u64 > GET_CAP {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "too large"));
+            }
+            let start = body.len();
+            body.resize(start + sz, 0);
+            ureader.read_exact(&mut body[start..])?;
+            let _ = read_line_capped(ureader, 16)?;
+        }
+    } else {
+        loop {
+            let n = ureader.read(&mut buf)?;
+            if n == 0 {
+                return Ok(body);
+            }
+            if body.len() as u64 + n as u64 > GET_CAP {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "too large"));
+            }
+            body.extend_from_slice(&buf[..n]);
+        }
+    }
+    Ok(body)
+}
+
+fn cmd_update(args: &[String]) {
+    let check_only = has_flag(args, "--check");
+    println!("current  : {}", VERSION);
+    let latest = match http_get(&format!("https://api.github.com/repos/{}/releases/latest", REPO)) {
+        Ok((200, body)) => serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v.get("tag_name").and_then(|t| t.as_str()).map(str::to_string)),
+        Ok((status, _)) => {
+            eprintln!("GitHub API returned HTTP {}", status);
+            None
+        }
+        Err(e) => {
+            eprintln!("could not reach GitHub: {}", e);
+            None
+        }
+    };
+    let latest = match latest {
+        Some(l) => l,
+        None => {
+            eprintln!(
+                "run the installer instead: curl -sSf https://raw.githubusercontent.com/{}/main/install.sh | bash",
+                REPO
+            );
+            std::process::exit(1);
+        }
+    };
+    let latest_ver = latest.trim_start_matches('v').to_string();
+    println!("latest   : {}", latest_ver);
+    if latest_ver == VERSION {
+        println!("✓ already up to date");
+        return;
+    }
+    if check_only {
+        println!("run `vibe-proxy update` to install");
+        return;
+    }
+    let asset = match asset_name() {
+        Some(a) => a,
+        None => {
+            eprintln!(
+                "no prebuilt binary for {}/{} — build from source: cargo install --git https://github.com/{}",
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                REPO
+            );
+            std::process::exit(1);
+        }
+    };
+    let url = format!("https://github.com/{}/releases/download/{}/{}", REPO, latest, asset);
+    print!("downloading {} … ", asset);
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    let body = match http_get(&url) {
+        Ok((200, body)) => body,
+        Ok((status, _)) => {
+            println!("HTTP {}", status);
+            eprintln!(
+                "download failed — re-run the installer: curl -sSf https://raw.githubusercontent.com/{}/main/install.sh | bash",
+                REPO
+            );
+            std::process::exit(1);
+        }
+        Err(e) => {
+            println!();
+            eprintln!("download failed: {}", e);
+            std::process::exit(1);
+        }
+    };
+    println!("{} bytes", body.len());
+    // 실행 파일 매직 확인(HTML 오류 페이지를 바이너리로 설치하는 사고 방지)
+    let is_exec = body.starts_with(&[0x7f, b'E', b'L', b'F'])
+        || body.starts_with(&[0xcf, 0xfa, 0xed, 0xfe])
+        || body.starts_with(&[0xca, 0xfe, 0xba, 0xbe]);
+    if !is_exec {
+        eprintln!("downloaded file is not an executable — aborting");
+        std::process::exit(1);
+    }
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("cannot locate my own binary: {}", e);
+            std::process::exit(1);
+        }
+    };
+    let tmp = exe.with_extension("new");
+    if let Err(e) = std::fs::write(&tmp, &body) {
+        eprintln!("could not write {}: {}", tmp.display(), e);
+        std::process::exit(1);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
+    }
+    if let Err(e) = std::fs::rename(&tmp, &exe) {
+        eprintln!("could not replace {}: {}", exe.display(), e);
+        let _ = std::fs::remove_file(&tmp);
+        std::process::exit(1);
+    }
+    if service_active() {
+        match systemctl(&["--user", "restart", SERVICE_NAME]) {
+            Some(o) if o.status.success() => println!("✓ service restarted"),
+            Some(o) => eprintln!("⚠ service restart failed: {}", String::from_utf8_lossy(&o.stderr).trim()),
+            None => {}
+        }
+    }
+    println!("✓ updated {} → {}", VERSION, latest);
 }
 
 // ---------------------------------------------------------------------------

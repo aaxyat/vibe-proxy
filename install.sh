@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
-# vibe-proxy installer — downloads the latest release binary and installs the systemd service.
-# Usage:  curl -sSf https://raw.githubusercontent.com/pinion05/vibe-proxy/main/install.sh | bash
-#         (extra args are passed to `vibe-proxy install`, e.g. `bash -s -- --host 0.0.0.0`)
+# vibe-proxy installer — downloads the latest release binary, installs the systemd service,
+# and asks for your Mistral Vibe API key. One command:
+#
+#   curl -sSf https://raw.githubusercontent.com/pinion05/vibe-proxy/main/install.sh | bash
+#
+# Extra args are passed to `vibe-proxy install`, e.g.:
+#   curl -sSf …/install.sh | bash -s -- --host 0.0.0.0
 set -euo pipefail
 
 REPO="pinion05/vibe-proxy"
@@ -16,8 +20,7 @@ ARCH="$(uname -m)"
 case "${OS}/${ARCH}" in
   Linux/x86_64) ASSET="vibe-proxy-x86_64-linux.tar.gz" ;;
   *) die "no prebuilt binary for ${OS}/${ARCH}.
-Install from source:  cargo install --git https://github.com/${REPO}"
-     ;;
+Install from source:  cargo install --git https://github.com/${REPO}" ;;
 esac
 
 command -v curl >/dev/null 2>&1 || die "curl is required"
@@ -33,7 +36,7 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "${TMP}"' EXIT
 curl -fsSL "https://github.com/${REPO}/releases/download/${TAG}/${ASSET}" -o "${TMP}/${ASSET}"
 tar -xzf "${TMP}/${ASSET}" -C "${TMP}"
-install -m 0755 "${TMP}/vibe-proxy" "${BIN}"
+install -m 0755 "${TMP}/vibe-proxy" "${BIN}.tmp" && mv -f "${BIN}.tmp" "${BIN}"
 printf '\033[1;32m==>\033[0m installed: %s\n' "${BIN}"
 
 case ":${PATH}:" in
@@ -41,14 +44,28 @@ case ":${PATH}:" in
   *) printf '\033[1;33mnote:\033[0m %s is not on your PATH — add it:\n  export PATH="%s:$PATH"\n' "${BIN_DIR}" "${BIN_DIR}" ;;
 esac
 
-# `curl | bash` 는 stdin 이 파이프라서 stdout TTY 여부로 판정한다
-if [ -t 1 ]; then
-  info "installing the systemd service"
-  "${BIN}" install "$@"
-  printf '\n'
-  info "almost done — store your Mistral Vibe API key:"
-  printf '  vibe-proxy login\n'
-  printf '\n(Get a key: https://chat.mistral.ai/code/extensions → Vibe API 키 → API 키 생성)\n'
-else
-  printf '\nvibe-proxy downloaded. To finish:\n  %s install\n  vibe-proxy login\n' "${BIN}"
+if [ ! -t 1 ]; then
+  # no terminal on stdout (CI, piped further): leave the rest to the user
+  printf '\nvibe-proxy downloaded. To finish:\n  %s install\n  %s login\n' "${BIN}" "${BIN}"
+  exit 0
 fi
+
+info "installing the systemd service"
+"${BIN}" install "$@"
+printf '\n'
+
+# `curl | bash` reads the script from stdin (a pipe), so the key prompt must read the
+# terminal directly — hence /dev/tty.
+info "one more step — your Mistral Vibe API key"
+printf '    get one at https://chat.mistral.ai/code/extensions  (Code → Vibe CLI → API 키 생성)\n'
+if [ -r /dev/tty ] && [ -w /dev/tty ]; then
+  "${BIN}" login < /dev/tty
+else
+  printf '\033[1;33mnote:\033[0m no terminal for input — run: vibe-proxy login\n'
+fi
+
+printf '\n'
+info "done — point your clients at http://127.0.0.1:8788/v1"
+"${BIN}" state
+printf '\nlogs: journalctl --user -u vibe-proxy -f   |   stop: vibe-proxy off\n'
+printf 'update later:  re-run this install command, or just:  vibe-proxy update\n'

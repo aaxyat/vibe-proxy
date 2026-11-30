@@ -45,14 +45,12 @@ The fix is one JSON field. The official Vibe CLI sends `metadata.call_source = "
 ## Quickstart
 
 ```bash
-# 1) install the binary + systemd service
+# 1) install — downloads the binary, installs the systemd service and
+#    asks for your Mistral Vibe API key (input hidden)
 curl -sSf https://raw.githubusercontent.com/pinion05/vibe-proxy/main/install.sh | bash
-
-# 2) store your Mistral Vibe API key (input hidden)
-vibe-proxy login
 ```
 
-Get a key once at [chat.mistral.ai/code/extensions](https://chat.mistral.ai/code/extensions) → **Vibe API 키** → **API 키 생성** (any plan works: Free, Pro, Education, Team).
+Get a key once at [chat.mistral.ai/code/extensions](https://chat.mistral.ai/code/extensions) → **Vibe API 키** → **API 키 생성** (any plan works: Free, Pro, Education, Team). The installer prompts for it at the end; you can also set it later with `vibe-proxy login`.
 
 ```bash
 # 3) point anything OpenAI-compatible at the proxy
@@ -81,12 +79,15 @@ No key in the request? The proxy attaches the one you stored. Bring your own `Au
 
 | Command | What it does |
 |---|---|
-| `vibe-proxy install` | install as a systemd **user** service and start it (boot-persistent) |
+| `vibe-proxy install` | install as a systemd **user** service and start it (boot-persistent). Safe to re-run: an existing install keeps its `--host`/`--port`, and the service restarts on the new binary |
+| `vibe-proxy update` | self-update from the latest GitHub release and restart the service (`--check` only reports) |
 | `vibe-proxy on` / `off` | start / stop the service |
-| `vibe-proxy status` | service, listener and key state at a glance |
+| `vibe-proxy state` | full state: version, service, memory, listener, key, paths, last log lines |
 | `vibe-proxy login` | store your Vibe API key (`~/.config/vibe-proxy/key`, mode 600) |
 | `vibe-proxy uninstall` | remove the service (`--purge` also deletes the stored key, config dir and the binary itself) |
 | `vibe-proxy run` | run in the foreground (what systemd runs; also the default action) |
+
+Updating: re-run the install command (the one-liner above) — it replaces the binary atomically, keeps your key and settings, and restarts the service. `vibe-proxy update` does the same without the shell.
 
 Flags: `install` and `run` accept `--host` (default `127.0.0.1`) and `--port` (default `8788`). `install` writes the choices into the unit file, e.g. `vibe-proxy install --host 0.0.0.0` for LAN/Tailscale use.
 
@@ -148,7 +149,7 @@ vibe-proxy login
 #      사용량이 월 $15 API 크레딧이 아니라 월 $150 Vibe & Studio 칸에서 차감된다
 ```
 
-`vibe-proxy on` / `off` / `status` 로 켜고 끄고 확인. 로그: `journalctl --user -u vibe-proxy -f`
+`vibe-proxy on`·`off` 로 켜고 끄고, `state` 로 확인. 업데이트는 설치 스크립트 재실행 또는 `vibe-proxy update`. 로그: `journalctl --user -u vibe-proxy -f`
 
 ## License
 
