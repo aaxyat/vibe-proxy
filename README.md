@@ -179,7 +179,7 @@ The menu lists the agents it found on the machine (directory **or** binary on `P
 |---|---|---|
 | Claude Code | `~/.claude/settings.json` | `model`, `env.ANTHROPIC_BASE_URL` = `…/claude`, `ANTHROPIC_API_KEY` + `ANTHROPIC_AUTH_TOKEN` (both, so a leftover z.ai token never wins), `ANTHROPIC_MODEL` |
 | Codex CLI | `~/.codex/config.toml` | `model`, `model_provider = "vibe-proxy"`, `[model_providers.vibe-proxy]` with `base_url = …/codex/v1`, `wire_api = "responses"` |
-| OpenCode | `~/.config/opencode/opencode.json` (JSONC kept byte-for-byte around the edit) | `provider.vibe-proxy` (`@ai-sdk/openai-compatible`, `…/openai/v1`), top-level `model = "vibe-proxy/<id>"` |
+| OpenCode | `~/.config/opencode/opencode.json` (JSONC kept byte-for-byte around the edit) | `provider.vibe-proxy` (`@ai-sdk/openai-compatible`, `…/openai/v1`), top-level `model = "vibe-proxy/<id>"`; `reasoning: true`, one `variants` entry per reasoning level (OpenCode shows them as `model#low` / `model#max`), `limit`/`modalities` from the model cache |
 | pi | `~/.pi/agent/models.json`, `settings.json` | provider `vibe-proxy` (`api: openai-completions`), `defaultProvider`/`defaultModel` |
 | Goose | `~/.config/goose/config.yaml` | `GOOSE_PROVIDER: openai`, `GOOSE_MODEL`, `openai.OPENAI_HOST` (host-only, Goose appends `/v1/chat/completions`), `OPENAI_API_KEY` |
 | Hermes | `~/.hermes/config.yaml` | `model.default`, `provider: custom`, `base_url`, `api_key` |
@@ -194,7 +194,7 @@ Mistral doesn't publish which `reasoning_effort` values each model accepts, but 
 
 Right now that gives: `mistral-large-4-0` → `low medium high`, `mistral-medium`/`small`/`magistral` and the `vibe-cli` models → `none high`, `zai-glm-5-3` → `low high max`, `glm-5-2`/`deepseek-v4-1` → the full `none … max`, `codestral`/`ministral` → none.
 
-The model list shows these next to each model, and when the model has more than one level a third screen asks which to use (arrow keys, default = highest, first entry = *upstream default*). The choice is written where the agent can express it — OpenCode `options.reasoningEffort` + `capabilities.reasoning.effort`, pi `thinkingLevelMap`, DSH `reasoningEfforts` + `reasoningEffort`, Codex `model_reasoning_effort` — and for Claude Code, which cannot send one, it is stored in the cache as the model's default and injected by the `/claude` route. Context window and vision from the same cache go into OpenCode's `limit`/`modalities` and pi's `contextWindow`/`input`.
+The model list shows these next to each model, and when the model has more than one level a third screen asks which to use (arrow keys, default = highest, first entry = *upstream default*). The choice is written where the agent can express it — OpenCode `variants` (one per level, pickable as `provider/model#level`) + `options.reasoningEffort`, pi `thinkingLevelMap`, DSH `reasoningEfforts` + `reasoningEffort`, Codex `model_reasoning_effort` — and for Claude Code, which cannot send one, it is stored in the cache as the model's default and injected by the `/claude` route. Context window and vision from the same cache go into OpenCode's `limit`/`modalities` and pi's `contextWindow`/`input`.
 
 ## Does it work?
 

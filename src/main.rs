@@ -1507,13 +1507,17 @@ fn apply_agent(home: &Path, id: &str, s: &Setup) -> std::io::Result<Vec<Written>
             if let Some(k) = key {
                 provider["options"]["apiKey"] = json!(k);
             }
+            // OpenCode 모델 항목은 additionalProperties: false — 스키마의 키만 쓴다.
+            // reasoning 은 bool, 선택지는 variants(피커에 provider/model:variant 로 뜬다).
             let entry = &mut provider["models"][model];
             if let Some(c) = s.model.context {
                 entry["limit"] = json!({ "context": c });
             }
             entry["modalities"] = json!({ "input": if vision { vec!["text", "image"] } else { vec!["text"] }, "output": ["text"] });
             if !levels.is_empty() {
-                entry["capabilities"] = json!({ "tools": true, "reasoning": { "supported": true, "effort": levels } });
+                entry["reasoning"] = json!(true);
+                let variants: Map<String, Value> = levels.iter().map(|l| (l.clone(), json!({ "reasoningEffort": l }))).collect();
+                entry["variants"] = Value::Object(variants);
             }
             if let Some(l) = level {
                 entry["options"] = json!({ "reasoningEffort": l });
@@ -2592,7 +2596,12 @@ fn cmd_provider(args: &[String]) {
                     std::process::exit(1);
                 }
             };
-            let Some(info) = models.iter().find(|m| m.id == *model || m.name == *model) else {
+            // id 를 먼저 정확히 찾는다 — 별칭 여럿이 같은 name(zai-glm-5-3 등)을 공유한다
+            let Some(info) = models
+                .iter()
+                .find(|m| m.id == *model)
+                .or_else(|| models.iter().find(|m| m.name == *model))
+            else {
                 eprintln!("✗ unknown model: {}   (list: vibe-proxy provider list)", model);
                 std::process::exit(2);
             };
@@ -5024,7 +5033,8 @@ mod provider_tests {
             let ocj = jsonc_get_string(&ocj_raw(&home), &["provider", "vibe-proxy", "models", "mistral-large-4-0", "options", "reasoningEffort"]);
             assert_eq!(ocj.as_deref(), Some("high"));
             let oc_raw = ocj_raw(&home);
-            assert!(oc_raw.contains("\"capabilities\": {") && oc_raw.contains("\"supported\": true") && oc_raw.contains("\"effort\": ["));
+            assert!(oc_raw.contains("\"variants\": {") && oc_raw.contains("\"high\": {") && oc_raw.contains("\"reasoningEffort\": \"high\""));
+            assert!(oc_raw.contains("\"reasoning\": true") && !oc_raw.contains("capabilities"));
             assert!(oc_raw.contains("\"limit\": {") && oc_raw.contains("\"context\": 1048576"));
             assert!(oc_raw.contains("\"modalities\": {") && oc_raw.contains("\"image\""));
             let pm: Value = serde_json::from_slice(&std::fs::read(pi_models(&home)).unwrap()).unwrap();
