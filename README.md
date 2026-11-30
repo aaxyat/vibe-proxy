@@ -116,6 +116,8 @@ Prefix the path with `/openai` and the proxy flattens responses back to the stan
 base_url = "http://127.0.0.1:8788/openai/v1"   # instead of …/v1
 ```
 
+It also strips fields Mistral forbids from echoing back (`model_id`, `reasoning_content` in request `messages` — Mistral answers `422 extra_forbidden` to its own round-tripped fields, which is exactly what a verbatim client like Grok CLI sends on turn 2+).
+
 Everything else is identical (key injection, `vibe_code` billing, byte-for-byte paths). The plain `/v1` route is untouched — clients that understand Mistral's native format keep getting it.
 
 ## Does it work?

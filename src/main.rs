@@ -7,6 +7,8 @@
 //! /openai 접두 경로(예: base_url …/openai/v1)는 업스트림에 /v1 로 보내고
 //! 응답의 content 파트 배열을 표준 문자열로 재구성한다(content 문자열 +
 //! reasoning_content). grok CLI 처럼 Mistral 원형을 못 받아들이는 클라이언트용.
+//! 요청 쪽에서는 Mistral 이 금지하는 역주행 필드(model_id·reasoning_content)를
+//! messages 에서 제거해 다턴 왕복 422 를 막는다.
 //! 기존 /v1 경로는 바이트 단위 통과 그대로.
 //!
 //! 설계(메모리 최적화): std 동기 소켓 + rustls + serde_json. 비동기 런타임 없음.
@@ -990,6 +992,33 @@ fn inject_metadata(body: &[u8]) -> Option<Vec<u8>> {
     serde_json::to_vec(&serde_json::Value::Object(obj)).ok()
 }
 
+/// /openai 호환 경로의 chat/completions 본문 준비: metadata.call_source 주입과
+/// 함께, 업스트림이 금지하는 역주행 필드(model_id·reasoning_content)를 messages
+/// 에서 제거한다. Mistral 은 자기 응답의 model_id / reasoning_content 가 히스토리로
+/// 돌아오면 422 extra_forbidden 로 거부한다(grok CLI 이 그대로 되돌려 보낸다).
+fn compat_prepare_body(body: &[u8]) -> Option<Vec<u8>> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let mut obj = match value {
+        serde_json::Value::Object(map) => map,
+        _ => return None,
+    };
+    if let Some(msgs) = obj.get_mut("messages").and_then(|m| m.as_array_mut()) {
+        for m in msgs.iter_mut() {
+            if let Some(o) = m.as_object_mut() {
+                o.remove("model_id");
+                o.remove("reasoning_content");
+            }
+        }
+    }
+    let mut md = match obj.get("metadata") {
+        Some(serde_json::Value::Object(m)) => m.clone(),
+        _ => serde_json::Map::new(),
+    };
+    md.insert("call_source".into(), serde_json::json!("vibe_code"));
+    obj.insert("metadata".into(), serde_json::Value::Object(md));
+    serde_json::to_vec(&serde_json::Value::Object(obj)).ok()
+}
+
 /// /openai 호환 경로의 응답 릴레이.
 /// SSE 라면 줄 단위로 변환해 흘려보내고, 아니면 본문 전체를 모아 한 번에 변환한다.
 fn compat_relay<R: BufRead>(
@@ -1191,16 +1220,21 @@ fn forward_one(
     };
 
     // 주입: POST + chat/completions + 비어있지 않은 본문
-    let injected_vec = if head.method == "POST"
+    // (/openai 호환 경로는 역주행 금지 필드 제거도 같이 한다)
+    let prepared_vec = if head.method == "POST"
         && head.path.contains("chat/completions")
         && !body.is_empty()
     {
-        inject_metadata(body)
+        if compat {
+            compat_prepare_body(body)
+        } else {
+            inject_metadata(body)
+        }
     } else {
         None
     };
-    let injected = injected_vec.is_some();
-    let send_body: &[u8] = injected_vec.as_deref().unwrap_or(body);
+    let injected = prepared_vec.is_some();
+    let send_body: &[u8] = prepared_vec.as_deref().unwrap_or(body);
 
     let mut upstream_stream = connect_upstream(upstream)?;
 
