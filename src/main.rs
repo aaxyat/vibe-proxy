@@ -24,6 +24,9 @@
 //!
 //! vibe-proxy provider: 설치된 에이전트(Claude Code·Codex·OpenCode·pi·Goose·Hermes·
 //! OpenClaw·DSH)를 감지하고 화살표 메뉴로 모델을 골라 각 에이전트 설정에 적용한다.
+//! 모델별 reasoning_effort 집합은 지원하지 않는 값을 보내면 400 메시지에 알려 주는 것을
+//! 이용해 한 번씩 프로브해 ~/.config/vibe-proxy/models.json 에 캐시하고, /codex·/claude
+//! 라우트가 그 캐시로 effort 를 맞춘다(추론 전 검증이라 토큰이 들지 않는다).
 //!
 //! 설계(메모리 최적화): std 동기 소켓 + rustls + serde_json. 비동기 런타임 없음.
 //! 스레드-per-접속(스택 256KB), 업스트림은 요청마다 새 연결, 응답은 청크 스트리밍.
@@ -39,7 +42,7 @@
 //!                                          안 보낼 때 프록시가 대신 넣음)
 //!   vibe-proxy provider [list|<agent> <model>]
 //!                                          설치된 에이전트 감지 + 화살표 메뉴로
-//!                                          모델을 골라 에이전트 설정에 적용
+//!                                          모델·reasoning level 을 골라 에이전트 설정에 적용
 //!   vibe-proxy uninstall / purge           uninstall=서비스만, purge=전부(키·설정·바이너리)
 //!   vibe-proxy help / version
 
@@ -507,6 +510,11 @@ fn http_get(url: &str) -> std::io::Result<(u16, Vec<u8>)> {
 
 /// bearer 가 있으면 Authorization 헤더를 붙인다(모델 목록을 업스트림에서 직접 받을 때).
 fn http_get_auth(url: &str, bearer: Option<&str>) -> std::io::Result<(u16, Vec<u8>)> {
+    http_request("GET", url, None, bearer)
+}
+
+/// 최소한의 HTTP 요청(GET·POST JSON, 리다이렉트 추적). body 가 있으면 POST.
+fn http_request(method: &str, url: &str, body: Option<&[u8]>, bearer: Option<&str>) -> std::io::Result<(u16, Vec<u8>)> {
     let mut current = url.to_string();
     for _ in 0..6 {
         let (origin, host, path) = split_url(&current)?;
@@ -515,11 +523,18 @@ fn http_get_auth(url: &str, bearer: Option<&str>) -> std::io::Result<(u16, Vec<u
             Some(k) => format!("Authorization: Bearer {}\r\n", k),
             None => String::new(),
         };
+        let (method, extra) = match body {
+            Some(b) => (method, format!("Content-Type: application/json\r\nContent-Length: {}\r\n", b.len())),
+            None => ("GET", String::new()),
+        };
         let req = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: vibe-proxy/{}\r\nAccept: application/octet-stream, application/vnd.github+json, application/json\r\n{}Connection: close\r\n\r\n",
-            path, host, VERSION, auth
+            "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: vibe-proxy/{}\r\nAccept: application/octet-stream, application/vnd.github+json, application/json\r\n{}{}Connection: close\r\n\r\n",
+            method, path, host, VERSION, auth, extra
         );
         stream.write_all(req.as_bytes())?;
+        if let Some(b) = body {
+            stream.write_all(b)?;
+        }
         stream.flush()?;
         let mut ureader = BufReader::with_capacity(16384, stream);
         let status_line = read_line_capped(&mut ureader, HEAD_CAP)?;
@@ -1365,7 +1380,7 @@ fn entry_span(lines: &[String], id: &str) -> Option<(usize, usize)> {
 /// DSH 프로파일 패치(cordis.patch.yml): llm-pi-ai 의 providers 에 vibe-proxy 블록을
 /// 넣고(있으면 통째로 교체), agent-default-model 의 provider/model 을 바꾼다.
 /// 엔트리 구조가 다르면 None(건드리지 않음).
-fn dsh_patch(text: &str, provider_block: &str, model: &str) -> Option<String> {
+fn dsh_patch(text: &str, provider_block: &str, model: &str, effort: Option<&str>) -> Option<String> {
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
     let (s, e) = entry_span(&lines, "llm-pi-ai")?;
     // 보통 `    providers:` 다음에 중첩 키가 오고, 비어 있으면 `    providers: {}` 한 줄이다
@@ -1386,7 +1401,11 @@ fn dsh_patch(text: &str, provider_block: &str, model: &str) -> Option<String> {
         }
     }
     let (s, e) = entry_span(&lines, "agent-default-model")?;
-    for (k, v) in [("provider", "vibe-proxy"), ("model", model)] {
+    let mut pairs: Vec<(&str, String)> = vec![("provider", "vibe-proxy".to_string()), ("model", model.to_string())];
+    if let Some(l) = effort {
+        pairs.push(("reasoningEffort", l.to_string()));
+    }
+    for (k, v) in pairs {
         match (s..e).find(|i| lines[*i].starts_with(&format!("    {}:", k))) {
             Some(i) => lines[i] = format!("    {}: {}", k, v),
             None => {
@@ -1400,8 +1419,39 @@ fn dsh_patch(text: &str, provider_block: &str, model: &str) -> Option<String> {
 
 // ---- 에이전트별 적용·상태 ----------------------------------------------------------
 
-/// 에이전트에 모델을 세팅한다. 쓴 파일 목록을 돌려준다.
-fn apply_agent(home: &Path, id: &str, model: &str, base: &str, key: Option<&str>) -> std::io::Result<Vec<Written>> {
+/// 적용 한 건의 입력: 고른 모델(캐시의 메타데이터 포함)·고른 reasoning level·base·키.
+struct Setup<'a> {
+    model: &'a ModelInfo,
+    level: Option<&'a str>,
+    base: &'a str,
+    key: Option<&'a str>,
+}
+
+/// pi 의 thinkingLevelMap: pi 의 단계(off·minimal·low·medium·high)마다 API 값을 적고,
+/// 지원하지 않는 단계는 null. xhigh·max 는 pi 가 안 쓴다.
+fn pi_thinking_level_map(levels: &[String]) -> Value {
+    let mut m = Map::new();
+    m.insert("off".into(), if levels.iter().any(|l| l == "none") { json!("none") } else { Value::Null });
+    for l in ["minimal", "low", "medium", "high"] {
+        m.insert(l.into(), if levels.iter().any(|x| x == l) { json!(l) } else { Value::Null });
+    }
+    Value::Object(m)
+}
+
+/// DSH 의 reasoningEfforts: `'off': null` 은 "끔"을 뜻하고 나머지는 API 값.
+fn dsh_reasoning_efforts(levels: &[String]) -> String {
+    let mut out = String::from("            reasoningEfforts:\n              'off': null\n");
+    for l in levels.iter().filter(|l| *l != "none") {
+        out.push_str(&format!("              {}: {}\n", l, l));
+    }
+    out
+}
+
+/// 에이전트에 모델(과 reasoning level)을 세팅한다. 쓴 파일 목록을 돌려준다.
+fn apply_agent(home: &Path, id: &str, s: &Setup) -> std::io::Result<Vec<Written>> {
+    let (model, base, key, level) = (s.model.id.as_str(), s.base, s.key, s.level);
+    let levels = &s.model.reasoning;
+    let vision = s.model.vision;
     let need_key = |agent: &str| -> std::io::Result<&str> {
         key.ok_or_else(|| {
             invalid(format!(
@@ -1421,6 +1471,8 @@ fn apply_agent(home: &Path, id: &str, model: &str, base: &str, key: Option<&str>
             // AUTH_TOKEN 이 남아 있으면 AUTH_TOKEN 이 우선이라 바꿔치운다
             env.insert("ANTHROPIC_API_KEY".into(), json!(k));
             env.insert("ANTHROPIC_AUTH_TOKEN".into(), json!(k));
+            // Claude Code 는 effort 를 보낼 수 없다 — /claude 라우트가 캐시의 기본값을 넣는다
+            set_model_effort(model, level);
             Ok(vec![write_json_backup(&claude_settings(home), &obj)?])
         }
         "codex" => {
@@ -1428,6 +1480,10 @@ fn apply_agent(home: &Path, id: &str, model: &str, base: &str, key: Option<&str>
             let text = read_trimmed(&codex_config(home));
             let text = toml_set_top(&text, "model", &format!("\"{}\"", model));
             let text = toml_set_top(&text, "model_provider", "\"vibe-proxy\"");
+            let text = match level {
+                Some(l) => toml_set_top(&text, "model_reasoning_effort", &format!("\"{}\"", l)),
+                None => text,
+            };
             let table = format!(
                 "name = \"vibe-proxy (Mistral Vibe)\"\nbase_url = \"{}\"\nwire_api = \"responses\"\n",
                 agent_base(id, base)
@@ -1451,6 +1507,17 @@ fn apply_agent(home: &Path, id: &str, model: &str, base: &str, key: Option<&str>
             if let Some(k) = key {
                 provider["options"]["apiKey"] = json!(k);
             }
+            let entry = &mut provider["models"][model];
+            if let Some(c) = s.model.context {
+                entry["limit"] = json!({ "context": c });
+            }
+            entry["modalities"] = json!({ "input": if vision { vec!["text", "image"] } else { vec!["text"] }, "output": ["text"] });
+            if !levels.is_empty() {
+                entry["capabilities"] = json!({ "tools": true, "reasoning": { "supported": true, "effort": levels } });
+            }
+            if let Some(l) = level {
+                entry["options"] = json!({ "reasoningEffort": l });
+            }
             let entry = serde_json::to_string_pretty(&provider).map_err(|e| invalid(format!("{}", e)))?;
             // 들여쓰기 4 로 다시 맞춘다(루트의 provider 객체 안)
             let entry = entry.lines().enumerate().map(|(n, l)| if n == 0 { l.to_string() } else { format!("  {}", l) }).collect::<Vec<_>>().join("\n");
@@ -1461,15 +1528,23 @@ fn apply_agent(home: &Path, id: &str, model: &str, base: &str, key: Option<&str>
             Ok(vec![write_text_backup(&path, &text)?])
         }
         "pi" => {
-            let k = need_key("pi")?;
+            let k = need_key("pi")?; // 키가 없으면 pi 가 로그인하라고 멈춘다
             let mut models = read_json_object(&pi_models(home))?;
             let mut p = json!({
                 "name": "vibe-proxy (Mistral Vibe)",
                 "baseUrl": agent_base(id, base),
                 "api": "openai-completions",
-                "models": [{ "id": model, "name": format!("{} (vibe-proxy)", model), "input": ["text"] }]
+                "models": [{ "id": model, "name": format!("{} (vibe-proxy)", model), "input": if vision { vec!["text", "image"] } else { vec!["text"] } }]
             });
             p["apiKey"] = json!(k);
+            let entry = &mut p["models"][0];
+            if let Some(c) = s.model.context {
+                entry["contextWindow"] = json!(c);
+            }
+            if !levels.is_empty() {
+                entry["reasoning"] = json!(true);
+                entry["thinkingLevelMap"] = pi_thinking_level_map(levels);
+            }
             object_mut(&mut models, "providers").insert("vibe-proxy".into(), p);
             let mut settings = read_json_object(&pi_settings(home))?;
             settings.insert("defaultProvider".into(), json!("vibe-proxy"));
@@ -1508,6 +1583,9 @@ fn apply_agent(home: &Path, id: &str, model: &str, base: &str, key: Option<&str>
             if let Some(k) = key {
                 p["apiKey"] = json!(k);
             }
+            if !levels.is_empty() {
+                p["models"][0]["reasoning"] = json!(true);
+            }
             object_mut(object_mut(&mut obj, "models"), "providers").insert("vibe-proxy".into(), p);
             let defaults = object_mut(object_mut(&mut obj, "agents"), "defaults");
             let primary = format!("vibe-proxy/{}", model);
@@ -1523,14 +1601,19 @@ fn apply_agent(home: &Path, id: &str, model: &str, base: &str, key: Option<&str>
             if patches.is_empty() {
                 return Err(invalid("no DSH profile with an llm-pi-ai entry under ~/.dsh/profiles/*/cordis.patch.yml".into()));
             }
-            let block = format!(
+            let mut block = format!(
                 "      vibe-proxy:\n        displayName: vibe-proxy (Mistral Vibe)\n        api: openai-completions\n        baseURL: {}\n        retryPolicy:\n          mode: normal\n          maxRetries: 3\n        models:\n          - id: {}\n            name: {} (vibe-proxy)\n",
                 agent_base(id, base), model, model
             );
+            if !levels.is_empty() {
+                block.push_str(&dsh_reasoning_efforts(levels));
+                block.push_str("            compat:\n              supportsReasoningEffort: true\n              maxTokensField: max_tokens\n");
+            }
+            let effort = level.map(|l| if l == "none" { "off" } else { l });
             let mut out = Vec::new();
             for p in patches {
                 let text = read_trimmed(&p);
-                let text = dsh_patch(&text, &block, model).ok_or_else(|| invalid(format!("unexpected layout in {}", p.display())))?;
+                let text = dsh_patch(&text, &block, model, effort).ok_or_else(|| invalid(format!("unexpected layout in {}", p.display())))?;
                 out.push(write_text_backup(&p, &text)?);
             }
             Ok(out)
@@ -1633,36 +1716,300 @@ fn model_rank(id: &str) -> u8 {
     }
 }
 
-/// /v1/models 응답 본문 → 정리된 모델 id 목록.
-fn parse_models(body: &[u8]) -> Vec<String> {
-    let mut ids: Vec<String> = serde_json::from_slice::<Value>(body)
-        .ok()
-        .and_then(|v| v.get("data").and_then(Value::as_array).map(|a| a.clone()))
-        .map(|a| a.iter().filter_map(|m| vstr(m, "id").map(str::to_string)).collect())
-        .unwrap_or_default();
-    ids.retain(|id| !is_non_chat_model(id));
-    ids.sort_by(|a, b| model_rank(a).cmp(&model_rank(b)).then_with(|| a.cmp(b)));
-    ids.dedup();
-    ids
+/// 모델 목록(메타데이터 + reasoning effort 캐시): 로컬 프록시 → 실패 시 저장된 키로 업스트림 직접.
+fn fetch_models(base: &str, key: Option<&str>) -> Result<Vec<ModelInfo>, String> {
+    ensure_model_cache(base, key, false, &mut |_| {})
 }
 
-/// 모델 목록: 실행 중인 로컬 프록시 → 실패 시 저장된 키로 업스트림 직접.
-fn fetch_models(base: &str, key: Option<&str>) -> Result<Vec<String>, String> {
-    let url = format!("{}/v1/models", base.trim_end_matches('/'));
-    match http_get_auth(&url, None) {
-        Ok((200, body)) => return Ok(parse_models(&body)),
-        Ok((status, _)) => return Err(format!("local proxy answered HTTP {} for /v1/models", status)),
-        Err(_) => {}
+// ---- 모델 캐시: 메타데이터 + 모델별 reasoning effort 집합 ------------------------------
+
+/// Mistral 의 reasoning_effort 정규 순서(낮은 것부터).
+const EFFORT_ORDER: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// 모델 하나: /v1/models 메타데이터 + 프로브로 알아낸 effort 집합.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct ModelInfo {
+    id: String,
+    name: String,
+    context: Option<u64>,
+    vision: bool,
+    /// 지원하는 reasoning_effort(정규 순서). 추론 없는 모델은 빈 벡터.
+    reasoning: Vec<String>,
+    /// 프로브 완료 여부(빈 벡터가 "아직 안 해봄"인지 "없음"인지 구분)
+    probed: bool,
+    /// 사용자가 고른 기본 effort — /claude·/codex 라우트가 요청에 넣는다.
+    effort: Option<String>,
+}
+
+impl ModelInfo {
+    fn to_json(&self) -> Value {
+        json!({
+            "name": self.name,
+            "context": self.context,
+            "vision": self.vision,
+            "reasoning": self.reasoning,
+            "probed": self.probed,
+            "effort": self.effort,
+        })
     }
-    let upstream = std::env::var("VIBE_PROXY_UPSTREAM").unwrap_or_else(|_| "https://api.mistral.ai".into());
-    match key {
-        Some(k) => match http_get_auth(&format!("{}/v1/models", upstream.trim_end_matches('/')), Some(k)) {
-            Ok((200, body)) => Ok(parse_models(&body)),
-            Ok((status, _)) => Err(format!("upstream answered HTTP {} for /v1/models", status)),
-            Err(e) => Err(format!("vibe-proxy is not running and the upstream is unreachable: {}", e)),
+
+    fn from_json(id: &str, v: &Value) -> ModelInfo {
+        ModelInfo {
+            id: id.to_string(),
+            name: vstr(v, "name").unwrap_or(id).to_string(),
+            context: v.get("context").and_then(Value::as_u64),
+            vision: v.get("vision").and_then(Value::as_bool).unwrap_or(false),
+            reasoning: v.get("reasoning").and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
+            probed: v.get("probed").and_then(Value::as_bool).unwrap_or(false),
+            effort: vstr(v, "effort").map(str::to_string),
+        }
+    }
+}
+
+fn model_cache_path() -> PathBuf {
+    config_dir().join("models.json")
+}
+
+/// (fetched_at, 모델별 정보) — 파일이 없거나 깨졌으면 None.
+fn load_model_cache() -> Option<(u64, std::collections::BTreeMap<String, ModelInfo>)> {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(model_cache_path()).ok()?).ok()?;
+    let fetched_at = v.get("fetched_at").and_then(Value::as_u64)?;
+    let mut out = std::collections::BTreeMap::new();
+    if let Some(Value::Object(m)) = v.get("models") {
+        for (id, info) in m {
+            out.insert(id.clone(), ModelInfo::from_json(id, info));
+        }
+    }
+    Some((fetched_at, out))
+}
+
+fn save_model_cache(fetched_at: u64, models: &std::collections::BTreeMap<String, ModelInfo>) -> std::io::Result<()> {
+    let obj: Map<String, Value> = models.iter().map(|(id, m)| (id.clone(), m.to_json())).collect();
+    let text = serde_json::to_string_pretty(&json!({ "fetched_at": fetched_at, "models": Value::Object(obj) })).unwrap_or_default();
+    if let Some(parent) = model_cache_path().parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(model_cache_path(), text)
+}
+
+/// /v1/models 본문 → ModelInfo 목록(effort 는 아직 비어 있음). completion_chatfalse
+/// 인 모델(임베딩·음성·OCR)은 이름과 무관하게 뺀다.
+fn parse_model_info(body: &[u8]) -> Vec<ModelInfo> {
+    let v: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+    let mut out: Vec<ModelInfo> = v
+        .get("data")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter(|m| m.get("capabilities").and_then(|c| c.get("completion_chat")).and_then(Value::as_bool) != Some(false))
+                .filter(|m| vstr(m, "id").map(|id| !is_non_chat_model(id)).unwrap_or(false))
+                .map(|m| ModelInfo {
+                    id: vstr(m, "id").unwrap_or("").to_string(),
+                    name: vstr(m, "name").unwrap_or("").to_string(),
+                    context: m.get("max_context_length").and_then(Value::as_u64),
+                    vision: m.get("capabilities").and_then(|c| c.get("vision")).and_then(Value::as_bool).unwrap_or(false),
+                    reasoning: Vec::new(),
+                    probed: false,
+                    effort: None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort_by(|a, b| model_rank(&a.id).cmp(&model_rank(&b.id)).then_with(|| a.id.cmp(&b.id)));
+    out.dedup_by(|a, b| a.id == b.id);
+    out
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// 400 메시지에서 지원 effort 집합을 꺼낸다. 두 가지 형식이 있다:
+/// `[<ReasoningEffort.high: 'high'>, …]`, `(…'none'…)`, `['low', 'high', 'max']`.
+/// 요청값 'xhigh' 는 메시지에 같이 들어 있어 제외한다(xhigh 를 지원하는 모델은 200 이므로).
+fn parse_efforts(text: &str) -> Vec<String> {
+    EFFORT_ORDER
+        .iter()
+        .filter(|l| **l != "xhigh" && text.contains(&format!("'{}'", l)))
+        .map(|l| l.to_string())
+        .collect()
+}
+
+/// 모델 하나를 프로브: 지원하지 않을 가능성이 높은 xhigh 를 보내면 검증 단계(400)에서
+/// 지원 집합을 알려준다 — 추론 전이라 토큰이 들지 않는다. 200 이면 xhigh 지원 → 전부 지원으로 본다.
+/// reasoning 이 없는 모델은 "not enabled" 메시지 → 빈 벡터.
+fn probe_reasoning(base: &str, key: Option<&str>, model: &str) -> Vec<String> {
+    let body = format!(
+        "{{\"model\":\"{}\",\"reasoning_effort\":\"xhigh\",\"max_tokens\":1,\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}]}}",
+        model
+    );
+    let path = "/v1/chat/completions";
+    let (status, resp) = match http_request("POST", &format!("{}{}", base.trim_end_matches('/'), path), Some(body.as_bytes()), None) {
+        Ok(r) => r,
+        Err(_) => match key {
+            Some(k) => {
+                let upstream = std::env::var("VIBE_PROXY_UPSTREAM").unwrap_or_else(|_| "https://api.mistral.ai".into());
+                match http_request("POST", &format!("{}{}", upstream.trim_end_matches('/'), path), Some(body.as_bytes()), Some(k)) {
+                    Ok(r) => r,
+                    Err(_) => return Vec::new(),
+                }
+            }
+            None => return Vec::new(),
         },
-        None => Err("vibe-proxy is not running (vibe-proxy on) and there is no stored key (vibe-proxy login)".into()),
+    };
+    if status != 200 {
+        return parse_efforts(&String::from_utf8_lossy(&resp));
     }
+    // xhigh 를 받는 모델: 최상단 max 까지 받으면 전부 지원으로 보고, 아니면 그 400 에서 집합을 읽는다
+    let body = body.replace("\"xhigh\"", "\"max\"");
+    match http_request("POST", &format!("{}{}", base.trim_end_matches('/'), path), Some(body.as_bytes()), None) {
+        Ok((200, _)) => EFFORT_ORDER.iter().map(|s| s.to_string()).collect(),
+        Ok((_, resp)) => parse_efforts(&String::from_utf8_lossy(&resp)),
+        Err(_) => vec!["xhigh".to_string()],
+    }
+}
+
+/// 아직 프로브하지 않은(또는 오래된) 모델을 8개씩 병렬로 프로브한다.
+fn probe_models(base: &str, key: Option<&str>, models: &mut [ModelInfo]) {
+    for chunk in models.chunks_mut(8) {
+        let ids: Vec<String> = chunk.iter().map(|m| m.id.clone()).collect();
+        let results: Vec<Vec<String>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = ids.iter().map(|id| scope.spawn(|| probe_reasoning(base, key, id))).collect();
+            handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+        });
+        for (m, r) in chunk.iter_mut().zip(results) {
+            m.reasoning = r;
+            m.probed = true;
+        }
+    }
+}
+
+const MODEL_CACHE_TTL: u64 = 7 * 86400;
+
+/// 모델 목록 + 캐시: /v1/models 메타데이터와 합치고, 새 모델이거나 7일 지났으면 프로브.
+/// refresh 면 무조건 다시 프로브.
+fn ensure_model_cache(base: &str, key: Option<&str>, refresh: bool, on_probe: &mut dyn FnMut(usize)) -> Result<Vec<ModelInfo>, String> {
+    let body = match http_get_auth(&format!("{}/v1/models", base.trim_end_matches('/')), None) {
+        Ok((200, b)) => b,
+        Ok((status, _)) => return Err(format!("local proxy answered HTTP {} for /v1/models", status)),
+        Err(_) => match key {
+            Some(k) => {
+                let upstream = std::env::var("VIBE_PROXY_UPSTREAM").unwrap_or_else(|_| "https://api.mistral.ai".into());
+                match http_get_auth(&format!("{}/v1/models", upstream.trim_end_matches('/')), Some(k)) {
+                    Ok((200, b)) => b,
+                    Ok((status, _)) => return Err(format!("upstream answered HTTP {} for /v1/models", status)),
+                    Err(e) => return Err(format!("vibe-proxy is not running and the upstream is unreachable: {}", e)),
+                }
+            }
+            None => return Err("vibe-proxy is not running (vibe-proxy on) and there is no stored key (vibe-proxy login)".into()),
+        },
+    };
+    let mut models = parse_model_info(&body);
+    if models.is_empty() {
+        return Err("the model list is empty".into());
+    }
+    let cache = load_model_cache();
+    let now = now_secs();
+    let stale = refresh || cache.as_ref().map(|c| now.saturating_sub(c.0) > MODEL_CACHE_TTL).unwrap_or(true);
+    let mut fresh: Vec<ModelInfo> = Vec::new();
+    for m in &mut models {
+        match cache.as_ref().and_then(|c| c.1.get(&m.id)) {
+            Some(c) if !stale && c.probed => {
+                m.reasoning = c.reasoning.clone();
+                m.probed = true;
+                m.effort = c.effort.clone();
+            }
+            _ => fresh.push(m.clone()),
+        }
+    }
+    // 새 것만 프로브하고 다시 합친다
+    if !fresh.is_empty() {
+        on_probe(fresh.len());
+        probe_models(base, key, &mut fresh);
+    }
+    let by_id: std::collections::BTreeMap<String, ModelInfo> = fresh.into_iter().map(|m| (m.id.clone(), m)).collect();
+    for m in models.iter_mut() {
+        if let Some(f) = by_id.get(&m.id) {
+            m.reasoning = f.reasoning.clone();
+            m.probed = true;
+        }
+        // 다시 프로브한 모델이라도 사용자가 고른 기본 effort 는 남긴다
+        if m.effort.is_none() {
+            let previous = cache.as_ref().and_then(|c| c.1.get(&m.id)).and_then(|c| c.effort.clone());
+            if let Some(e) = previous {
+                if m.reasoning.iter().any(|l| *l == e) {
+                    m.effort = Some(e);
+                }
+            }
+        }
+    }
+    let map: std::collections::BTreeMap<String, ModelInfo> = models.iter().map(|m| (m.id.clone(), m.clone())).collect();
+    save_model_cache(now, &map).map_err(|e| format!("could not write {}: {}", model_cache_path().display(), e))?;
+    Ok(models)
+}
+
+/// 사용자가 고른 기본 effort 를 캐시에 기록한다(None 이면 지운다).
+fn set_model_effort(model: &str, level: Option<&str>) {
+    let (fetched_at, mut map) = load_model_cache().unwrap_or_else(|| (now_secs(), std::collections::BTreeMap::new()));
+    let m = map.entry(model.to_string()).or_insert_with(|| ModelInfo { id: model.to_string(), ..ModelInfo::default() });
+    m.effort = level.map(str::to_string);
+    let _ = save_model_cache(fetched_at, &map);
+}
+
+/// 프록시 라우트용 조회 — 파일 수정 시간으로 메모이제이션.
+fn cached_model(id: &str) -> Option<ModelInfo> {
+    static CACHE: std::sync::Mutex<Option<(u64, std::collections::BTreeMap<String, ModelInfo>)>> = std::sync::Mutex::new(None);
+    let path = model_cache_path();
+    let mtime = std::fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if g.as_ref().map(|c| c.0) != Some(mtime) {
+        *g = Some((mtime, load_model_cache().map(|c| c.1).unwrap_or_default()));
+    }
+    g.as_ref()?.1.get(id).cloned()
+}
+
+/// 요청한 effort 가 이 모델의 지원 집합에 없으면 가장 가까운 값으로(높은 쪽 우선), 집합을
+/// 모르면 None 을 돌려줘 호출자가 빼게 한다. 집합이 비어 있으면(추론 없는 모델) None.
+fn match_effort(requested: &str, levels: &[String]) -> Option<String> {
+    let rank = |l: &str| EFFORT_ORDER.iter().position(|e| *e == l).unwrap_or(EFFORT_ORDER.len());
+    if levels.is_empty() {
+        return None;
+    }
+    if levels.iter().any(|l| l == requested) {
+        return Some(requested.to_string());
+    }
+    let r = rank(requested);
+    // 요청보다 낮거나 같은 것 중 가장 높은 것, 없으면 지원 집합에서 가장 낮은 것
+    let lower: Vec<&String> = levels.iter().filter(|l| rank(l) <= r).collect();
+    lower.iter().max_by_key(|l| rank(l)).map(|l| l.to_string()).or_else(|| levels.iter().min_by_key(|l| rank(l)).map(|l| l.to_string()))
+}
+
+/// 모델의 기본 effort 가 캐시에 있고 그 모델이 지원하면 요청 본문에 reasoning_effort 를 넣는다.
+fn with_default_effort(mut body: Vec<u8>, info: Option<&ModelInfo>) -> Vec<u8> {
+    let Some(info) = info else { return body };
+    let Some(level) = info.effort.as_deref() else { return body };
+    if !info.reasoning.iter().any(|l| l == level) {
+        return body;
+    }
+    if let Ok(mut v) = serde_json::from_slice::<Value>(&body) {
+        if let Some(obj) = v.as_object_mut() {
+            if !obj.contains_key("reasoning_effort") {
+                obj.insert("reasoning_effort".into(), json!(level));
+            }
+            if let Ok(out) = serde_json::to_vec(&v) {
+                body = out;
+            }
+        }
+    }
+    body
 }
 
 /// 클라이언트 설정에 적을 base URL: 플래그 > 유닛 파일 > 기본값. 0.0.0.0 은 127.0.0.1 로.
@@ -1904,42 +2251,11 @@ enum View {
         sel: usize,
         filter: String,
     },
-}
-
-fn cmd_provider(args: &[String]) {
-    let home = home_dir();
-    let base = provider_base_url(args);
-    match args.first().map(String::as_str) {
-        None if tty::is_tty() => provider_tui(&home, &base),
-        Some("list") | None => provider_list(&home, &base),
-        Some(id) if AGENTS.iter().any(|a| a.0 == id) => {
-            let Some(model) = args.get(1) else {
-                eprintln!("usage: vibe-proxy provider {} <model>   (list: vibe-proxy provider list)", id);
-                std::process::exit(2);
-            };
-            match apply_agent(&home, id, model, &base, load_key().as_deref()) {
-                Ok(written) => {
-                    println!("✓ {} → {}", agent_name(id), model);
-                    for w in &written {
-                        print_written(w, &home);
-                    }
-                    println!("  base URL: {}", agent_base(id, &base));
-                }
-                Err(e) => {
-                    eprintln!("✗ {}: {}", agent_name(id), e);
-                    std::process::exit(1);
-                }
-            }
-        }
-        Some(other) => {
-            eprintln!(
-                "unknown agent: {}  (supported: {})",
-                other,
-                AGENTS.iter().map(|a| a.0).collect::<Vec<_>>().join(", ")
-            );
-            std::process::exit(2);
-        }
-    }
+    Levels {
+        agent: usize,
+        model: usize,
+        sel: usize,
+    },
 }
 
 fn print_written(w: &Written, home: &Path) {
@@ -1949,6 +2265,7 @@ fn print_written(w: &Written, home: &Path) {
     }
 }
 
+/// (id, 이름, 설치됨, 현재 vibe-proxy 모델) — 화면과 목록이 같은 데이터를 쓴다.
 fn agent_rows(home: &Path, base: &str) -> Vec<(&'static str, &'static str, bool, Option<String>)> {
     AGENTS
         .iter()
@@ -1972,6 +2289,30 @@ fn describe_route(id: &str) -> &'static str {
     }
 }
 
+/// 모델 줄의 reasoning 표시: `none low medium high` 또는 `-`.
+fn levels_label(m: &ModelInfo) -> String {
+    if m.reasoning.is_empty() {
+        "-".to_string()
+    } else {
+        m.reasoning.join(" ")
+    }
+}
+
+/// 레벨 선택 화면의 항목: 첫째는 "(upstream default)", 뒤는 지원 effort.
+fn level_options(m: &ModelInfo) -> Vec<String> {
+    let mut v = vec!["(upstream default)".to_string()];
+    v.extend(m.reasoning.iter().cloned());
+    v
+}
+
+fn context_label(m: &ModelInfo) -> String {
+    match m.context {
+        Some(c) => format!("context {}", c),
+        None => "context ?".to_string(),
+    }
+}
+
+/// 비대화형 목록: 감지 결과·현재 상태·건드릴 파일·모델( reasoning 집합 포함)·사용법.
 fn provider_list(home: &Path, base: &str) {
     println!("vibe-proxy provider — agents on this machine   (base {})", base);
     println!();
@@ -1983,22 +2324,51 @@ fn provider_list(home: &Path, base: &str) {
             .map(|p| tilde(p, home))
             .collect::<Vec<_>>()
             .join(", ");
-        println!("  {} {:<16} {:<28} {}  [{}; {}]{}", mark, name, describe_status(&status), files, describe_route(id), agent_base(id, base), inst);
+        println!(
+            "  {} {:<16} {:<28} {}  [{}; {}]{}",
+            mark,
+            name,
+            describe_status(&status),
+            files,
+            describe_route(id),
+            agent_base(id, base),
+            inst
+        );
     }
     println!();
-    match fetch_models(base, load_key().as_deref()) {
-        Ok(models) => println!("models   : {}", models.join(", ")),
+    let key = load_key();
+    match fetch_models(&base, key.as_deref()) {
+        Ok(models) => {
+            let line: Vec<String> = models
+                .iter()
+                .map(|m| {
+                    let eff = m.effort.as_deref().map(|e| format!("*{}", e)).unwrap_or_default();
+                    if m.reasoning.is_empty() {
+                        format!("{}{}", m.id, eff)
+                    } else {
+                        format!("{}({}){}", m.id, m.reasoning.join("/"), eff)
+                    }
+                })
+                .collect();
+            println!("models   : {}", line.join(", "));
+            println!("           (parentheses = reasoning efforts the model accepts; * = the level vibe-proxy injects)");
+        }
         Err(e) => println!("models   : unavailable — {}", e),
     }
-    println!("set one  : vibe-proxy provider <agent> <model>    menu: vibe-proxy provider");
+    println!("set one  : vibe-proxy provider <agent> <model> [level]    menu: vibe-proxy provider    re-probe: vibe-proxy provider refresh");
 }
 
-fn provider_tui(home: &Path, base: &str) {
+/// 메뉴: 에이전트 목록 → 모델 목록(타이핑으로 필터) → reasoning level → 적용. q/Esc/Ctrl-C 로 나간다.
+fn provider_tui(home: &Path, base: &str, refresh: bool) {
     let key = load_key();
-    let models = match fetch_models(&base, key.as_deref()) {
+    let mut screen = Screen { drawn: 0 };
+    // 새 모델이면 reasoning 집합을 프로브한다 — 몇 초 걸리니 먼저 한 줄 보여준다
+    let models = match ensure_model_cache(&base, key.as_deref(), refresh, &mut |n| {
+        screen.draw(&[format!(" probing reasoning levels for {} models …", n)]);
+    }) {
         Ok(m) if !m.is_empty() => m,
         Ok(_) => {
-            eprintln!("upstream lists no chat models");
+            eprintln!("the upstream lists no chat models");
             return;
         }
         Err(e) => {
@@ -2006,14 +2376,14 @@ fn provider_tui(home: &Path, base: &str) {
             return;
         }
     };
-    let mut rows = agent_rows(home, base);
+    let rows = agent_rows(home, &base);
     let Some(raw) = tty::Raw::enter() else {
         provider_list(home, &base);
         eprintln!("\n(interactive picker needs a terminal)");
         return;
     };
-    let mut screen = Screen { drawn: 0 };
-    let mut view = View::Agents { sel: 0, note: None };
+    let first = rows.iter().position(|r| r.2).unwrap_or(0);
+    let mut view = View::Agents { sel: first, note: None };
     loop {
         match &mut view {
             View::Agents { sel, note } => {
@@ -2026,23 +2396,19 @@ fn provider_tui(home: &Path, base: &str) {
                     let mark = if *installed { "✓" } else { "·" };
                     let tail = if *installed { "" } else { "  (not installed)" };
                     lines.push(format!(
-                        " {} {} {:<16} {}   {}{}",
+                        " {} {} {:<16} {:<28} {}{}",
                         cursor,
                         mark,
                         name,
                         describe_status(status),
-                        describe_route(*id),
+                        describe_route(id),
                         tail
                     ));
                 }
                 lines.push(String::new());
                 if let Some((agent, ok, detail)) = note {
                     let (_, name, _, _) = rows[*agent];
-                    lines.push(if *ok {
-                        format!("  ✓ {} configured", name)
-                    } else {
-                        format!("  ✗ {} — nothing changed", name)
-                    });
+                    lines.push(if *ok { format!("  ✓ {} configured", name) } else { format!("  ✗ {}", name) });
                     for d in detail {
                         lines.push(format!("    {}", d));
                     }
@@ -2059,10 +2425,12 @@ fn provider_tui(home: &Path, base: &str) {
                 }
             }
             View::Models { agent, sel, filter } => {
-                let (id, name, ..) = rows[*agent];
-                let list: Vec<&String> = models
+                let (_, name, ..) = rows[*agent];
+                let list: Vec<usize> = models
                     .iter()
-                    .filter(|m| filter.is_empty() || m.to_ascii_lowercase().contains(&filter.to_ascii_lowercase()))
+                    .enumerate()
+                    .filter(|(_, m)| filter.is_empty() || m.id.to_ascii_lowercase().contains(&filter.to_ascii_lowercase()))
+                    .map(|(i, _)| i)
                     .collect();
                 let len = list.len();
                 *sel = (*sel).min(len.saturating_sub(1));
@@ -2077,9 +2445,9 @@ fn provider_tui(home: &Path, base: &str) {
                 if start > 0 {
                     lines.push(format!("    ↑ {} more", start));
                 }
-                for (n, m) in list[start..].iter().take(ROWS).enumerate() {
+                for (n, &i) in list[start..].iter().take(ROWS).enumerate() {
                     let cursor = if start + n == *sel { "›" } else { " " };
-                    lines.push(format!("   {} {}", cursor, m));
+                    lines.push(format!("   {} {:<30} {}", cursor, models[i].id, levels_label(&models[i])));
                 }
                 let shown = (len - start).min(ROWS);
                 if start + shown < len {
@@ -2105,24 +2473,43 @@ fn provider_tui(home: &Path, base: &str) {
                     Key::Back => view = View::Agents { sel: *agent, note: None },
                     Key::Quit => break,
                     Key::Enter if len > 0 => {
-                        let model = list[*sel].clone();
-                        let (ok, detail) = match apply_agent(home, id, &model, &base, key.as_deref()) {
-                            Ok(written) => {
-                                let mut d = vec![format!("model: {}   base URL: {}", model, agent_base(id, &base))];
-                                for w in &written {
-                                    d.push(match &w.backup {
-                                        Some(b) => format!("wrote {}   (backup: {})", tilde(&w.path, home), tilde(b, home)),
-                                        None => format!("wrote {}", tilde(&w.path, home)),
-                                    });
-                                }
-                                (true, d)
-                            }
-                            Err(e) => (false, vec![format!("{}", e)]),
-                        };
-                        if ok {
-                            rows = agent_rows(home, base); // 방금 바뀐 상태를 목록에 바로 반영
+                        let i = list[*sel];
+                        if models[i].reasoning.is_empty() {
+                            let note = apply_and_note(home, &rows, *agent, &models[i], None, &base, key.as_deref());
+                            view = View::Agents { sel: *agent, note: Some(note) };
+                        } else {
+                            view = View::Levels { agent: *agent, model: i, sel: models[i].reasoning.len() };
                         }
-                        view = View::Agents { sel: *agent, note: Some((*agent, ok, detail)) };
+                    }
+                    _ => {}
+                }
+            }
+            View::Levels { agent, model, sel } => {
+                let (_, name, ..) = rows[*agent];
+                let m = &models[*model];
+                let opts = level_options(m);
+                let mut lines = vec![format!(
+                    " vibe-proxy provider › {} › {} — reasoning level",
+                    name, m.id
+                )];
+                lines.push(format!("   {} · {} · {}", m.name, context_label(m), if m.vision { "vision" } else { "text only" }));
+                lines.push(String::new());
+                for (n, o) in opts.iter().enumerate() {
+                    let cursor = if n == *sel { "›" } else { " " };
+                    lines.push(format!("   {} {}", cursor, o));
+                }
+                lines.push(String::new());
+                lines.push("  ↑/↓ move   Enter set   Esc back".to_string());
+                screen.draw(&lines);
+                match read_key() {
+                    Key::Up => *sel = (*sel + opts.len() - 1) % opts.len(),
+                    Key::Down => *sel = (*sel + 1) % opts.len(),
+                    Key::Back => view = View::Models { agent: *agent, sel: 0, filter: String::new() },
+                    Key::Quit => break,
+                    Key::Enter => {
+                        let level = if *sel == 0 { None } else { Some(opts[*sel].as_str()) };
+                        let note = apply_and_note(home, &rows, *agent, m, level, &base, key.as_deref());
+                        view = View::Agents { sel: *agent, note: Some(note) };
                     }
                     _ => {}
                 }
@@ -2132,6 +2519,123 @@ fn provider_tui(home: &Path, base: &str) {
     drop(raw);
     println!("\x1b[?25h");
     provider_list(home, &base);
+}
+
+/// 적용하고 화면에 보여줄 메모를 만든다. id 는 사용하지 않지만 시그니처 통일을 위해 둔다.
+#[allow(clippy::needless_pass_by_value)]
+fn apply_and_note(
+    home: &Path,
+    rows: &[(&'static str, &'static str, bool, Option<String>)],
+    agent: usize,
+    model: &ModelInfo,
+    level: Option<&str>,
+    base: &str,
+    key: Option<&str>,
+) -> (usize, bool, Vec<String>) {
+    let (id, _, _, _) = rows[agent];
+    let setup = Setup { model, level, base, key };
+    match apply_agent(home, id, &setup) {
+        Ok(written) => {
+            let mut d = vec![format!(
+                "model: {}   reasoning: {}   base URL: {}",
+                model.id,
+                level.map(|l| format!("→ {}", l)).unwrap_or_else(|| "upstream default".to_string()),
+                agent_base(id, base)
+            )];
+            for w in &written {
+                d.push(match &w.backup {
+                    Some(b) => format!("wrote {}   (backup: {})", tilde(&w.path, home), tilde(b, home)),
+                    None => format!("wrote {}", tilde(&w.path, home)),
+                });
+            }
+            (agent, true, d)
+        }
+        Err(e) => (agent, false, vec![format!("{}", e)]),
+    }
+}
+
+/// vibe-proxy provider                      메뉴(TTY 가 아니면 목록)
+/// vibe-proxy provider list                 목록만
+/// vibe-proxy provider refresh              reasoning 집합을 다시 프로브
+/// vibe-proxy provider <agent> <model> [level]   바로 적용
+fn cmd_provider(args: &[String]) {
+    let home = home_dir();
+    let base = provider_base_url(args);
+    let key = load_key();
+    match args.first().map(String::as_str) {
+        None if tty::is_tty() => provider_tui(&home, &base, false),
+        Some("list") | None => provider_list(&home, &base),
+        Some("refresh") => {
+            println!("probing reasoning levels for every model …");
+            match ensure_model_cache(&base, key.as_deref(), true, &mut |n| println!("  probing {} models", n)) {
+                Ok(models) => {
+                    println!("✓ {} models cached in {}", models.len(), tilde(&model_cache_path(), &home));
+                    for m in &models {
+                        println!("  {:<30} {}", m.id, levels_label(m));
+                    }
+                }
+                Err(e) => {
+                    eprintln!("✗ {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some(id) if AGENTS.iter().any(|a| a.0 == id) => {
+            let Some(model) = args.get(1).filter(|m| !m.is_empty()) else {
+                eprintln!("usage: vibe-proxy provider {} <model> [level]   (list: vibe-proxy provider list)", id);
+                std::process::exit(2);
+            };
+            let models = match ensure_model_cache(&base, key.as_deref(), false, &mut |_| {}) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("✗ {}", e);
+                    std::process::exit(1);
+                }
+            };
+            let Some(info) = models.iter().find(|m| m.id == *model || m.name == *model) else {
+                eprintln!("✗ unknown model: {}   (list: vibe-proxy provider list)", model);
+                std::process::exit(2);
+            };
+            let level = args.get(2).map(String::as_str);
+            if let Some(l) = level {
+                if !info.reasoning.iter().any(|x| x == l) {
+                    eprintln!(
+                        "✗ {} does not accept reasoning level {:?} — it supports: {}",
+                        info.id,
+                        l,
+                        levels_label(info)
+                    );
+                    std::process::exit(2);
+                }
+            }
+            match apply_agent(&home, id, &Setup { model: info, level, base: &base, key: key.as_deref() }) {
+                Ok(written) => {
+                    println!(
+                        "✓ {} → {}{}",
+                        agent_name(id),
+                        info.id,
+                        level.map(|l| format!("   reasoning: {}", l)).unwrap_or_default()
+                    );
+                    for w in &written {
+                        print_written(w, &home);
+                    }
+                    println!("  base URL: {}", agent_base(id, &base));
+                }
+                Err(e) => {
+                    eprintln!("✗ {}: {}", agent_name(id), e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some(other) => {
+            eprintln!(
+                "unknown agent: {}  (supported: {})",
+                other,
+                AGENTS.iter().map(|a| a.0).collect::<Vec<_>>().join(", ")
+            );
+            std::process::exit(2);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2671,8 +3175,21 @@ fn codex_prepare_body(body: &[u8]) -> Option<Vec<u8>> {
             obj.remove("tool_choice");
         }
     }
+    // reasoning.effort: 캐시에 이 모델의 지원 집합이 있으면 맞춰 보내고(Codex 의 xhigh 등은
+    // 모델이 거부한다), 모르면 빼서 모델 기본값을 쓰게 한다
+    let model = obj.get("model").and_then(Value::as_str).unwrap_or("").to_string();
+    let levels: Vec<String> = cached_model(&model).map(|m| m.reasoning).unwrap_or_default();
     if let Some(r) = obj.get_mut("reasoning").and_then(|r| r.as_object_mut()) {
-        r.remove("effort");
+        let requested = r.get("effort").and_then(Value::as_str).map(str::to_string);
+        let mapped = requested.and_then(|e| match_effort(&e, &levels));
+        match mapped {
+            Some(e) => {
+                r.insert("effort".into(), json!(e));
+            }
+            None => {
+                r.remove("effort");
+            }
+        }
         if r.is_empty() {
             obj.remove("reasoning");
         }
@@ -3432,7 +3949,14 @@ fn forward_one(
         }
         if path_only.ends_with("/messages") && !body.is_empty() {
             match anthropic_to_openai(body) {
-                Some(r) => Some(r),
+                Some(mut r) => {
+                    // 캐시에 사용자가 고른 기본 effort 가 있으면 넣는다(Claude Code 는 보낼 수 없다)
+                    let mapped = serde_json::from_slice::<Value>(&r.upstream).ok().and_then(|v| vstr(&v, "model").map(str::to_string));
+                    if let Some(m) = mapped {
+                        r.upstream = with_default_effort(r.upstream, cached_model(&m).as_ref());
+                    }
+                    Some(r)
+                }
                 None => {
                     let out = anthropic_error_body(
                         400,
@@ -4187,16 +4711,95 @@ mod provider_tests {
         r
     }
 
+    /// 테스트용 모델 정보: effort 집합 none/low/high, 컨텍스트·비전 있음.
+    fn info(id: &str) -> ModelInfo {
+        ModelInfo {
+            id: id.to_string(),
+            name: id.to_string(),
+            context: Some(1048576),
+            vision: true,
+            reasoning: vec!["none".into(), "low".into(), "high".into()],
+            probed: true,
+            effort: None,
+        }
+    }
+
+    fn ocj_raw(home: &Path) -> String {
+        std::fs::read_to_string(opencode_config(home)).unwrap()
+    }
+
+    fn setup<'a>(model: &'a ModelInfo, base: &'a str, key: Option<&'a str>, level: Option<&'a str>) -> Setup<'a> {
+        Setup { model, level, base, key }
+    }
+
     #[test]
     fn models_are_filtered_and_ranked() {
-        let body = br#"{"data":[{"id":"voxtral-small-latest"},{"id":"mistral-small-latest"},{"id":"mistral-embed"},
-            {"id":"mistral-medium-latest"},{"id":"mistral-large-4-0"},{"id":"codestral-latest"},{"id":"mistral-large-2512"},
-            {"id":"zai-glm-5-3"},{"id":"pixtral-large"},{"id":"mistral-small-latest"},{"id":"mistral-ocr"}]}"#;
+        let body = br#"{"data":[{"id":"voxtral-small-latest","capabilities":{"completion_chat":true}},{"id":"mistral-small-latest","capabilities":{"completion_chat":true},"max_context_length":200000},
+            {"id":"mistral-embed","capabilities":{"completion_chat":false}},{"id":"weird-name","capabilities":{"completion_chat":false}},
+            {"id":"mistral-medium-latest","capabilities":{"completion_chat":true,"vision":true},"name":"Mistral Medium"},
+            {"id":"mistral-large-4-0","capabilities":{"completion_chat":true}},{"id":"codestral-latest","capabilities":{"completion_chat":true}},
+            {"id":"zai-glm-5-3","capabilities":{"completion_chat":true}},{"id":"mistral-small-latest","capabilities":{"completion_chat":true}}]}"#;
+        let m = parse_model_info(body);
         assert_eq!(
-            parse_models(body),
-            ["mistral-large-2512", "mistral-large-4-0", "mistral-medium-latest", "mistral-small-latest", "codestral-latest", "zai-glm-5-3", "pixtral-large"]
+            m.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(),
+            ["mistral-large-4-0", "mistral-medium-latest", "mistral-small-latest", "codestral-latest", "zai-glm-5-3"]
         );
-        assert!(parse_models(b"garbage").is_empty());
+        assert_eq!((m[1].name.as_str(), m[1].context, m[1].vision), ("Mistral Medium", None, true));
+        assert_eq!(m[2].context, Some(200000));
+        assert!(m.iter().all(|x| !x.probed && x.reasoning.is_empty()));
+        assert!(parse_model_info(b"garbage").is_empty());
+    }
+
+    #[test]
+    fn efforts_are_parsed_from_probe_messages() {
+        assert_eq!(parse_efforts("reasoning_effort xhigh is not supported for this model, supported values: [<ReasoningEffort.high: 'high'>, <ReasoningEffort.low: 'low'>, <ReasoningEffort.none: 'none'>]"), ["none", "low", "high"]);
+        assert_eq!(parse_efforts("reasoning_effort='xhigh' is not supported for this model. Must be one of (<ReasoningEffort.none: 'none'>, <ReasoningEffort.high: 'high'>)"), ["none", "high"]);
+        assert_eq!(parse_efforts("reasoning_effort 'xhigh' is not supported for this model; supported values: ['low', 'high', 'max']"), ["low", "high", "max"]);
+        assert!(parse_efforts("reasoning_effort is not enabled for this model").is_empty());
+        assert!(parse_efforts("Input should be 'none', 'minimal', 'low', 'medium', 'high', 'xhigh' or 'max'").len() == 6); // 전체 enum(필터 없이)도 정규 순서
+    }
+
+    #[test]
+    fn effort_matching() {
+        let levels: Vec<String> = ["none", "low", "high"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(match_effort("high", &levels).as_deref(), Some("high"));
+        assert_eq!(match_effort("xhigh", &levels).as_deref(), Some("high")); // 가장 가까운 아래
+        assert_eq!(match_effort("max", &levels).as_deref(), Some("high"));
+        assert_eq!(match_effort("medium", &levels).as_deref(), Some("low"));
+        assert_eq!(match_effort("minimal", &levels).as_deref(), Some("none"));
+        let glm: Vec<String> = ["low", "high", "max"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(match_effort("xhigh", &glm).as_deref(), Some("high")); // 요청을 넘지 않는 가장 가까운 아래
+        assert_eq!(match_effort("none", &glm).as_deref(), Some("low")); // 낮은 게 없으면 지원 집합의 최소
+        assert_eq!(match_effort("high", &Vec::new()), None); // 집합을 모르면 빼게 한다
+    }
+
+    #[test]
+    fn level_maps_for_pi_and_dsh() {
+        let levels: Vec<String> = ["none", "high"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(pi_thinking_level_map(&levels), json!({"off":"none","minimal":null,"low":null,"medium":null,"high":"high"}));
+        let glm: Vec<String> = ["low", "max"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(pi_thinking_level_map(&glm), json!({"off":null,"minimal":null,"low":"low","medium":null,"high":null}));
+        assert!(dsh_reasoning_efforts(&levels).contains("'off': null
+              high: high
+"));
+        assert!(!dsh_reasoning_efforts(&levels).contains("none:"));
+    }
+
+    #[test]
+    fn default_effort_is_injected_only_when_valid() {
+        let mut m = info("m");
+        m.effort = Some("high".into());
+        let out = with_default_effort(br#"{"model":"m","messages":[]}"#.to_vec(), Some(&m));
+        assert_eq!(out, br#"{"model":"m","messages":[],"reasoning_effort":"high"}"#);
+        // 클라이언트가 이미 정했으면 건드리지 않는다
+        let out = with_default_effort(br#"{"model":"m","reasoning_effort":"low"}"#.to_vec(), Some(&m));
+        assert_eq!(out, br#"{"model":"m","reasoning_effort":"low"}"#);
+        // 고른 level 이 지원 집합에 없거나, level 이 없으면 그대로
+        m.effort = Some("max".into());
+        assert_eq!(with_default_effort(b"{}".to_vec(), Some(&m)), b"{}".to_vec());
+        m.effort = None;
+        assert_eq!(with_default_effort(b"{}".to_vec(), Some(&m)), b"{}".to_vec());
+        assert_eq!(with_default_effort(b"{}".to_vec(), None), b"{}".to_vec());
     }
 
     #[test]
@@ -4267,16 +4870,16 @@ mod provider_tests {
     fn dsh_patch_inserts_then_replaces() {
         let text = "- id: llm-pi-ai\n  name: '@deepseek-ai/dsh-llm-pi-ai'\n  config:\n    providers:\n      zai:\n        apiKeyEnv: ZAI\n        models:\n          - id: glm\n- id: agent-default-model\n  name: '@deepseek-ai/dsh-agent-default-model'\n  config:\n    provider: zai\n    model: glm\n- id: other\n  config:\n    x: 1\n";
         let block = "      vibe-proxy:\n        api: openai-completions\n        baseURL: http://127.0.0.1:8788/openai/v1\n";
-        let out = dsh_patch(text, block, "mistral-large-4-0").unwrap();
+        let out = dsh_patch(text, block, "mistral-large-4-0", None).unwrap();
         assert!(out.starts_with("- id: llm-pi-ai\n  name: '@deepseek-ai/dsh-llm-pi-ai'\n  config:\n    providers:\n      vibe-proxy:\n        api: openai-completions\n        baseURL: http://127.0.0.1:8788/openai/v1\n      zai:\n        apiKeyEnv: ZAI\n        models:\n          - id: glm\n- id: agent-default-model"));
         assert!(out.contains("    provider: vibe-proxy\n    model: mistral-large-4-0\n- id: other\n  config:\n    x: 1\n"));
         // 다시 적용: 블록은 하나, 모델만 바뀐다
-        let out2 = dsh_patch(&out, block, "mistral-medium-latest").unwrap();
+        let out2 = dsh_patch(&out, block, "mistral-medium-latest", None).unwrap();
         assert_eq!(out2.matches("      vibe-proxy:").count(), 1);
         assert!(out2.contains("    provider: vibe-proxy\n    model: mistral-medium-latest\n"));
         assert!(out2.contains("      zai:\n        apiKeyEnv: ZAI"));
         // 구조가 다르면 None(건드리지 않음)
-        assert!(dsh_patch("- id: other\n", block, "m").is_none());
+        assert!(dsh_patch("- id: other\n", block, "m", None).is_none());
     }
 
     fn backups(home: &Path) -> usize {
@@ -4323,7 +4926,7 @@ mod provider_tests {
             for (id, name, _) in AGENTS {
                 assert!(agent_installed(&home, id), "{} not detected", id);
                 assert_eq!(agent_status(&home, id, base), None, "{} should start unset", id);
-                let written = apply_agent(&home, id, model, base, Some("k:1")).unwrap_or_else(|e| panic!("{}: {}", name, e));
+                let written = apply_agent(&home, id, &setup(&info(model), base, Some("k:1"), None)).unwrap_or_else(|e| panic!("{}: {}", name, e));
                 assert!(!written.is_empty());
                 assert!(written.iter().all(|w| w.backup.is_some()), "{}: existing files get a backup", name);
                 assert_eq!(agent_status(&home, id, base).as_deref(), Some(model), "{} status", name);
@@ -4332,7 +4935,7 @@ mod provider_tests {
             assert!(n >= 9, "backups: {}", n);
             // 다시 적용: 내용이 같아 백업이 늘지 않는다
             for (id, _, _) in AGENTS {
-                let written = apply_agent(&home, id, model, base, Some("k:1")).unwrap();
+                let written = apply_agent(&home, id, &setup(&info(model), base, Some("k:1"), None)).unwrap();
                 assert!(written.iter().all(|w| w.backup.is_none()), "{} idempotent", id);
             }
             assert_eq!(backups(&home), n);
@@ -4378,7 +4981,7 @@ mod provider_tests {
         with_xdg(&home, || {
             for (id, _, _) in AGENTS {
                 assert!(!agent_installed(&home, id) || on_path(id));
-                let err = apply_agent(&home, id, "mistral-small-latest", base, None).err();
+                let err = apply_agent(&home, id, &setup(&info("mistral-small-latest"), base, None, None)).err();
                 match *id {
                     // 이 쪽은 설정에 키가 없어도 인증 헤더 없이 보내고 프록시가 저장된 키를 넣는다
                     "codex" | "opencode" | "openclaw" => assert!(err.is_none(), "{}: {:?}", id, err),
@@ -4388,19 +4991,66 @@ mod provider_tests {
                     _ => assert!(err.is_some(), "{} must require a key", id),
                 }
             }
-            apply_agent(&home, "codex", "mistral-small-latest", base, None).unwrap();
+            apply_agent(&home, "codex", &setup(&info("mistral-small-latest"), base, None, None)).unwrap();
             assert_eq!(toml_get_top(&std::fs::read_to_string(codex_config(&home)).unwrap(), "model_provider").as_deref(), Some("vibe-proxy"));
-            apply_agent(&home, "opencode", "mistral-small-latest", base, None).unwrap(); // 키 없어도 됨(프록시가 넣음)
+            apply_agent(&home, "opencode", &setup(&info("mistral-small-latest"), base, None, None)).unwrap(); // 키 없어도 됨(프록시가 넣음)
             let oc = std::fs::read_to_string(opencode_config(&home)).unwrap();
             assert!(oc.contains("\"vibe-proxy/mistral-small-latest\"") && !oc.contains("apiKey"));
             // dsh: llm-pi-ai 패치가 있는 프로파일이 없으면 안내 메시지
-            let e = apply_agent(&home, "dsh", "m", base, None).err().unwrap();
+            let e = apply_agent(&home, "dsh", &setup(&info("m"), base, None, None)).err().unwrap();
             assert!(e.to_string().contains("no DSH profile"));
             std::fs::create_dir_all(home.join(".dsh/profiles/tui")).unwrap();
             std::fs::write(home.join(".dsh/profiles/tui/cordis.patch.yml"), "- id: llm-pi-ai\n  config:\n    providers: {}\n- id: agent-default-model\n  config:\n    provider: x\n    model: y\n").unwrap();
-            apply_agent(&home, "dsh", "mistral-small-latest", base, None).unwrap();
+            apply_agent(&home, "dsh", &setup(&info("mistral-small-latest"), base, None, None)).unwrap();
             assert_eq!(agent_status(&home, "dsh", base).as_deref(), Some("mistral-small-latest"));
-            assert!(apply_agent(&home, "nope", "m", base, None).is_err());
+            assert!(apply_agent(&home, "nope", &setup(&info("m"), base, None, None)).is_err());
+            std::fs::remove_dir_all(&home).ok();
+        });
+    }
+
+    /// reasoning level 까지 골랐을 때: OpenCode·pi·DSH·Codex 설정에 effort 가 들어가고,
+    /// Claude Code 는 설정 대신 캐시에 기록해 /claude 라우트가 주입하게 한다.
+    #[test]
+    fn apply_with_a_reasoning_level() {
+        let home = tmp_home("levels");
+        let base = "http://127.0.0.1:8788";
+        with_xdg(&home, || {
+            std::fs::create_dir_all(home.join(".dsh/profiles/web")).unwrap();
+            std::fs::write(home.join(".dsh/profiles/web/cordis.patch.yml"), "- id: llm-pi-ai\n  config:\n    providers: {}\n- id: agent-default-model\n  config:\n    provider: x\n").unwrap();
+            let m = info("mistral-large-4-0");
+            for (id, _, _) in AGENTS {
+                apply_agent(&home, id, &setup(&m, base, Some("k:1"), Some("high"))).unwrap_or_else(|e| panic!("{}: {}", id, e));
+            }
+            let ocj = jsonc_get_string(&ocj_raw(&home), &["provider", "vibe-proxy", "models", "mistral-large-4-0", "options", "reasoningEffort"]);
+            assert_eq!(ocj.as_deref(), Some("high"));
+            let oc_raw = ocj_raw(&home);
+            assert!(oc_raw.contains("\"capabilities\": {") && oc_raw.contains("\"supported\": true") && oc_raw.contains("\"effort\": ["));
+            assert!(oc_raw.contains("\"limit\": {") && oc_raw.contains("\"context\": 1048576"));
+            assert!(oc_raw.contains("\"modalities\": {") && oc_raw.contains("\"image\""));
+            let pm: Value = serde_json::from_slice(&std::fs::read(pi_models(&home)).unwrap()).unwrap();
+            let pme = &pm["providers"]["vibe-proxy"]["models"][0];
+            assert_eq!(pme["reasoning"], true);
+            assert_eq!(pme["thinkingLevelMap"]["high"], "high");
+            assert_eq!(pme["thinkingLevelMap"]["off"], "none");
+            assert_eq!(pme["thinkingLevelMap"]["max"], Value::Null);
+            assert_eq!(pme["contextWindow"], 1048576);
+            assert_eq!(pme["input"], json!(["text", "image"]));
+            let codex = std::fs::read_to_string(codex_config(&home)).unwrap();
+            assert_eq!(toml_get_top(&codex, "model_reasoning_effort").as_deref(), Some("high"));
+            let patch = std::fs::read_to_string(home.join(".dsh/profiles/web/cordis.patch.yml")).unwrap();
+            assert!(patch.contains("            reasoningEfforts:\n              'off': null\n              low: low\n              high: high\n"));
+            assert!(patch.contains("    reasoningEffort: high\n"));
+            assert!(patch.contains("              supportsReasoningEffort: true\n"));
+            // Claude Code: 캐시에 기록
+            let (_, cache) = load_model_cache().unwrap();
+            assert_eq!(cache["mistral-large-4-0"].effort.as_deref(), Some("high"));
+            // level 없이 다시 적용하면 캐시의 effort 는 지워진다
+            apply_agent(&home, "claude", &setup(&m, base, Some("k:1"), None)).unwrap();
+            let (_, cache) = load_model_cache().unwrap();
+            assert_eq!(cache["mistral-large-4-0"].effort, None);
+            // 'none' 을 고르면 DSH 에는 off 로 간다
+            apply_agent(&home, "dsh", &setup(&m, base, None, Some("none"))).unwrap();
+            assert!(std::fs::read_to_string(home.join(".dsh/profiles/web/cordis.patch.yml")).unwrap().contains("    reasoningEffort: off\n"));
             std::fs::remove_dir_all(&home).ok();
         });
     }

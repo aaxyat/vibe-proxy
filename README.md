@@ -94,7 +94,7 @@ claude
 | `vibe-proxy on` / `off` | start / stop the service |
 | `vibe-proxy state` | full state: version, service, memory, listener, key, paths, last log lines |
 | `vibe-proxy login` | store your Vibe API key (`~/.config/vibe-proxy/key`, mode 600) |
-| `vibe-proxy provider` | **set up your agents**: detects Claude Code, Codex, OpenCode, pi, Goose, Hermes, OpenClaw and DSH on this machine, lets you arrow-pick one and a Mistral model, and writes that agent's config for you (backs up what it changes). `provider list` prints the table without the menu |
+| `vibe-proxy provider` | **set up your agents**: detects Claude Code, Codex, OpenCode, pi, Goose, Hermes, OpenClaw and DSH on this machine, lists the Mistral models **with the reasoning levels each one accepts** (probed once, cached), lets you arrow-pick a model and a level, and writes each agent's config (previous file kept as `.bak-vibe-proxy-<timestamp>`). `provider list` prints the table without the menu, `provider <agent> <model> [level]` sets one directly, `provider refresh` re-probes |
 | `vibe-proxy uninstall` | remove the service (keeps your key and the binary) |
 | `vibe-proxy purge` | remove everything: service, key, config dir and the binary itself |
 | `vibe-proxy run` | run in the foreground (what systemd runs; also the default action) |
@@ -163,7 +163,7 @@ Model names: `claude-*` is mapped to a Mistral model — `mistral-large-4-0` by 
 
 ### `/codex` compat route (v0.1.9+)
 
-Codex CLI only speaks the OpenAI **Responses API** (`wire_api = "responses"` since 0.17x), and Mistral serves one natively at `/v1/responses` — so the proxy mostly passes through. Prefix the path with `/codex` and it: merges `metadata.call_source = "vibe_code"` (Mistral accepts it on `/responses`), drops built-in tools Codex sends that Mistral rejects with `400 code 3051` (`web_search`, `namespace`, … — only client-executed `function` tools survive), and drops `reasoning.effort` (Codex's `xhigh`/`minimal` values are refused per model; the summary setting is kept, the effort is left to the model). No `env_key` needed: without one Codex sends no Authorization header and the proxy attaches the stored key.
+Codex CLI only speaks the OpenAI **Responses API** (`wire_api = "responses"` since 0.17x), and Mistral serves one natively at `/v1/responses` — so the proxy mostly passes through. Prefix the path with `/codex` and it: merges `metadata.call_source = "vibe_code"` (Mistral accepts it on `/responses`), drops built-in tools Codex sends that Mistral rejects with `400 code 3051` (`web_search`, `namespace`, … — only client-executed `function` tools survive), and fits `reasoning.effort` to the model: Mistral refuses Codex's `xhigh`/`minimal` on most models, so the proxy looks the model up in the cache `vibe-proxy provider` builds (below) and sends the requested level if the model takes it, otherwise the nearest lower one (`xhigh` → `high`, `minimal` → `none`); models with no reasoning or not in the cache get no effort at all. No `env_key` needed: without one Codex sends no Authorization header and the proxy attaches the stored key.
 
 ### `vibe-proxy provider` — set up your agents (v0.1.9+)
 
@@ -187,6 +187,14 @@ The menu lists the agents it found on the machine (directory **or** binary on `P
 | DSH | `~/.dsh/profiles/*/cordis.patch.yml` (every profile with an `llm-pi-ai` entry) | `providers.vibe-proxy` block, `agent-default-model` → `provider/model` |
 
 Rules: the stored Vibe key is embedded where the agent refuses to run without one (Claude Code, pi, Goose, Hermes) and omitted where the proxy injects it anyway (Codex, DSH; OpenCode/OpenClaw get it only if one is stored). Existing files are edited in place — JSON via serde, TOML/YAML/DSH line-by-line, OpenCode's JSONC with a comment- and trailing-comma-aware scanner — so everything you had (other providers, projects, MCP servers, permissions) stays. A changed file is first copied to `<file>.bak-vibe-proxy-<UTC timestamp>`; re-running with the same model changes nothing and creates no new backup. Configs point at `http://127.0.0.1:8788` (or the `--host/--port` of your install).
+
+#### Reasoning levels, per model
+
+Mistral doesn't publish which `reasoning_effort` values each model accepts, but it tells you when you send one it doesn't like: `reasoning_effort xhigh is not supported for this model, supported values: [high, low, …]`. That check happens before inference, so `vibe-proxy provider` **probes every model once** (8 in parallel, ~5 s for 35 models, no tokens billed) and caches the answer in `~/.config/vibe-proxy/models.json` together with the `/v1/models` metadata (context window, vision). The cache is refreshed after 7 days or on demand (`vibe-proxy provider refresh`).
+
+Right now that gives: `mistral-large-4-0` → `low medium high`, `mistral-medium`/`small`/`magistral` and the `vibe-cli` models → `none high`, `zai-glm-5-3` → `low high max`, `glm-5-2`/`deepseek-v4-1` → the full `none … max`, `codestral`/`ministral` → none.
+
+The model list shows these next to each model, and when the model has more than one level a third screen asks which to use (arrow keys, default = highest, first entry = *upstream default*). The choice is written where the agent can express it — OpenCode `options.reasoningEffort` + `capabilities.reasoning.effort`, pi `thinkingLevelMap`, DSH `reasoningEfforts` + `reasoningEffort`, Codex `model_reasoning_effort` — and for Claude Code, which cannot send one, it is stored in the cache as the model's default and injected by the `/claude` route. Context window and vision from the same cache go into OpenCode's `limit`/`modalities` and pi's `contextWindow`/`input`.
 
 ## Does it work?
 
@@ -238,8 +246,10 @@ vibe-proxy login
 #      (claude-* 모델명은 mistral-large-4-0, haiku 계열은 mistral-medium-latest 로)
 # 4) 에이전트 설정은 메뉴 하나로: vibe-proxy provider
 #    - Claude Code·Codex·OpenCode·pi·Goose·Hermes·OpenClaw·DSH 를 자동 감지,
-#      화살표로 에이전트 → 모델을 고르면 해당 에이전트 설정 파일에 바로 적용
+#      화살표로 에이전트 → 모델 → reasoning level 을 고르면 해당 에이전트 설정 파일에 바로 적용
 #      (기존 파일은 .bak-vibe-proxy-<시각> 으로 남김)
+#    - 모델마다 받는 reasoning level 은 자동으로 프로브해 목록 옆에 보여 준다
+#      (캐시: ~/.config/vibe-proxy/models.json, 7일마다 또는 `vibe-proxy provider refresh`)
 ```
 
 `vibe-proxy on`·`off` 로 켜고 끄고, `state` 로 확인. 업데이트는 설치 스크립트 재실행 또는 `vibe-proxy update`. 로그: `journalctl --user -u vibe-proxy -f`
