@@ -251,10 +251,16 @@ fn cmd_uninstall(args: &[String]) {
     let _ = std::fs::remove_file(unit_path());
     println!("✓ service removed");
     if has_flag(args, "--purge") {
-        let _ = std::fs::remove_file(key_file_path());
-        println!("✓ stored key deleted");
+        let _ = std::fs::remove_dir_all(config_dir());
+        println!("✓ stored key and config removed");
+        // 바이너리 자체도 제거(스크립트 설치 사용자의 완전한 제거)
+        if let Ok(exe) = std::env::current_exe() {
+            if std::fs::remove_file(&exe).is_ok() {
+                println!("✓ binary removed ({})", exe.display());
+            }
+        }
     } else if key_file_path().exists() {
-        println!("  (stored key kept — use --purge to delete it too)");
+        println!("  (stored key kept — use --purge to delete it, the config dir and the binary too)");
     }
 }
 

@@ -85,7 +85,7 @@ No key in the request? The proxy attaches the one you stored. Bring your own `Au
 | `vibe-proxy on` / `off` | start / stop the service |
 | `vibe-proxy status` | service, listener and key state at a glance |
 | `vibe-proxy login` | store your Vibe API key (`~/.config/vibe-proxy/key`, mode 600) |
-| `vibe-proxy uninstall` | remove the service (`--purge` also deletes the stored key) |
+| `vibe-proxy uninstall` | remove the service (`--purge` also deletes the stored key, config dir and the binary itself) |
 | `vibe-proxy run` | run in the foreground (what systemd runs; also the default action) |
 
 Flags: `install` and `run` accept `--host` (default `127.0.0.1`) and `--port` (default `8788`). `install` writes the choices into the unit file, e.g. `vibe-proxy install --host 0.0.0.0` for LAN/Tailscale use.
