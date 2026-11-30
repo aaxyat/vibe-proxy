@@ -1,0 +1,155 @@
+<div align="center">
+
+<img src="docs/logo.svg" width="150" alt="vibe-proxy logo" />
+
+# vibe-proxy
+
+**Route your Mistral API usage to the $150/mo Vibe & Studio quota — with a 0.4 MB local proxy.**
+
+[![release](https://img.shields.io/github/v/release/pinion05/vibe-proxy?style=flat-square&color=FF7000)](https://github.com/pinion05/vibe-proxy/releases)
+[![license](https://img.shields.io/badge/license-MIT-black?style=flat-square)](LICENSE)
+[![made with](https://img.shields.io/badge/built_with-std%20%C2%B7%20rustls%20%C2%B7%20serde__json-orange?style=flat-square)](Cargo.toml)
+[![memory](https://img.shields.io/badge/idle_memory-0.4_MB-2EA043?style=flat-square)](#built-tiny-on-purpose)
+[![verified](https://img.shields.io/badge/behavior_check-299%2F299_cases-8957E5?style=flat-square)](#does-it-work)
+
+[Quickstart](#quickstart) · [Commands](#commands) · [How it works](#how-it-works) · [Caveats](#caveats) · [한국어](#한국어-빠른-시작)
+
+</div>
+
+---
+
+## The problem
+
+A Mistral plan with Vibe (Pro / Education / Team) gives you **two separate monthly allowances**, and they are not equal:
+
+| Allowance | Monthly size | What burns it by default |
+|---|---|---|
+| API credits | **$15** | any plain API call (`api.mistral.ai`) |
+| Vibe & Studio usage | **$150** | the official Vibe CLI / IDE / web |
+
+Run your own tools — OpenCode, agents, scripts — against `api.mistral.ai` and every token chews through the small $15 bucket. The $150 bucket stays untouched.
+
+The fix is one JSON field. The official Vibe CLI sends `metadata.call_source = "vibe_code"` on its chat completions; requests carrying it are billed to the Vibe & Studio allowance. **vibe-proxy adds that field for you, transparently, to every request that passes through it** — so any client can use the same allowance your Vibe subscription already includes.
+
+```
+            ┌─────────────────────────────────────────────┐
+ your app ─▶│ vibe-proxy (127.0.0.1:8788)                 │──▶ api.mistral.ai
+            │  • chat/completions POST:                  │
+            │      injects metadata.call_source=          │
+            │      "vibe_code"   →  bills the $150 quota  │
+            │  • everything else: passed through,         │
+            │    streamed (SSE included)                   │
+            └─────────────────────────────────────────────┘
+```
+
+## Quickstart
+
+```bash
+# 1) install the binary + systemd service
+curl -sSf https://raw.githubusercontent.com/pinion05/vibe-proxy/main/install.sh | bash
+
+# 2) store your Mistral Vibe API key (input hidden)
+vibe-proxy login
+```
+
+Get a key once at [chat.mistral.ai/code/extensions](https://chat.mistral.ai/code/extensions) → **Vibe API 키** → **API 키 생성** (any plan works: Free, Pro, Education, Team).
+
+```bash
+# 3) point anything OpenAI-compatible at the proxy
+curl http://127.0.0.1:8788/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"mistral-large-4-0","messages":[{"role":"user","content":"hi"}]}'
+```
+
+No key in the request? The proxy attaches the one you stored. Bring your own `Authorization` header and it is passed through untouched.
+
+**OpenCode** — add one line to `~/.config/opencode/opencode.json`:
+
+```jsonc
+{
+  "providers": {
+    "mistral": {
+      "settings": { "baseURL": "http://127.0.0.1:8788/v1" }
+    }
+  }
+}
+```
+
+**Other clients** — use `http://127.0.0.1:8788/v1` as the base URL and `mistral-large-4-0`, `mistral-medium-latest`, `zai-glm-5-3`, … as model names. If your tool wants a key, paste your Vibe API key; it rides along unchanged.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `vibe-proxy install` | install as a systemd **user** service and start it (boot-persistent) |
+| `vibe-proxy on` / `off` | start / stop the service |
+| `vibe-proxy status` | service, listener and key state at a glance |
+| `vibe-proxy login` | store your Vibe API key (`~/.config/vibe-proxy/key`, mode 600) |
+| `vibe-proxy uninstall` | remove the service (`--purge` also deletes the stored key) |
+| `vibe-proxy run` | run in the foreground (what systemd runs; also the default action) |
+
+Flags: `install` and `run` accept `--host` (default `127.0.0.1`) and `--port` (default `8788`). `install` writes the choices into the unit file, e.g. `vibe-proxy install --host 0.0.0.0` for LAN/Tailscale use.
+
+Service logs: `journalctl --user -u vibe-proxy -f`
+
+## How it works
+
+For every request that passes through:
+
+- **`POST … /chat/completions` with a JSON-object body** — merges `metadata.call_source = "vibe_code"` into the body (your own `metadata` fields are preserved), then forwards it.
+- **Everything else** — forwarded byte-for-byte (method, path, query, headers).
+- **Responses** — streamed through unbuffered (chunked transfer), so SSE streaming works.
+- **Your key** — never stored by the proxy unless you opt in via `login`; even then it is only attached when your request has no `Authorization` header, and it never leaves your machine except toward `api.mistral.ai`.
+- **Malformed bodies** (broken JSON, non-standard constants such as `NaN`/`Infinity`, out-of-range integers) are passed through untouched rather than rewritten — the proxy never makes a request *more* broken than the client sent.
+
+Non-goals: no config files, no telemetry, no async runtime. The whole thing is one [`src/main.rs`](src/main.rs) you can read in a sitting.
+
+## Does it work?
+
+Measured on an Education (student Pro) plan, same API key, same model (`mistral-large-4-0`), reading the plan page after each call:
+
+| Request | API $15 bucket | Vibe & Studio $150 bucket |
+|---|---|---|
+| direct to `api.mistral.ai` | $0.09 → **$0.13** ↑ | $0.35 (flat) |
+| through vibe-proxy | $0.13 (flat) | $0.35 → **$0.59** ↑ |
+
+Buckets reset on the 1st of each month. Development of the injection logic was verified case-by-case against a reference implementation with [rust-anything](https://github.com/erkamyaman/rust-anything) — **299/299 recorded cases** (including 285 auto-generated edge cases: broken JSON, unicode paths, array bodies, non-JSON bodies, header traps).
+
+## Built tiny on purpose
+
+No async runtime, no web framework — `std` synchronous sockets, `rustls`, `serde_json`. Thread-per-connection with 256 KB stacks, one TLS connection per request, hand-rolled HTTP/1.1 framing.
+
+| | |
+|---|---|
+| idle memory (systemd cgroup) | **0.4 MB** (peak 1.8 MB during a request) |
+| binary size | ~1.5 MB |
+| idle threads | 1 |
+| dependencies | 3 crates |
+
+## Caveats
+
+- The quota routing relies on **undocumented behavior observed on 2026-11-30**. Mistral can change or restrict it at any time — if your usage lands in the wrong bucket, check the [plan page](https://admin.mistral.ai/subscription), and open an issue.
+- You need a Mistral plan that includes Vibe for the $150 bucket to exist. On the Free plan there is nothing to route.
+- When the Vibe & Studio bucket is exhausted, calls stop until the next month **if pay-as-you-go is off** — same as the official Vibe CLI.
+- This project is not affiliated with Mistral AI.
+
+## 한국어: 빠른 시작
+
+```bash
+# 1) 설치 (systemd 사용자 서비스로 등록)
+curl -sSf https://raw.githubusercontent.com/pinion05/vibe-proxy/main/install.sh | bash
+
+# 2) Vibe API 키 저장 (chat.mistral.ai/code/extensions 에서 발급)
+vibe-proxy login
+
+# 3) 클라이언트 base URL 을 http://127.0.0.1:8788/v1 로 지정
+#    - 요청에 Authorization 이 없으면 저장한 키를 자동으로 붙인다
+#    - chat/completions 에 metadata.call_source="vibe_code" 를 주입해서
+#      사용량이 월 $15 API 크레딧이 아니라 월 $150 Vibe & Studio 칸에서 차감된다
+```
+
+`vibe-proxy on` / `off` / `status` 로 켜고 끄고 확인. 로그: `journalctl --user -u vibe-proxy -f`
+
+## License
+
+[MIT](LICENSE)

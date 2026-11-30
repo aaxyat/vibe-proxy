@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bolt" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#FFBE0B"/>
+      <stop offset="0.55" stop-color="#FF7000"/>
+      <stop offset="1" stop-color="#F2330E"/>
+    </linearGradient>
+    <linearGradient id="ring" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2A2F3A"/>
+      <stop offset="1" stop-color="#15181E"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="104" fill="url(#ring)"/>
+  <rect x="14" y="14" width="484" height="484" rx="92" fill="none" stroke="#3A4150" stroke-width="2" opacity="0.6"/>
+  <!-- route: client → proxy → api -->
+  <circle cx="88" cy="256" r="26" fill="#E8ECF3"/>
+  <circle cx="88" cy="256" r="12" fill="#15181E"/>
+  <circle cx="424" cy="256" r="30" fill="none" stroke="#FF7000" stroke-width="10" opacity="0.9"/>
+  <circle cx="424" cy="256" r="9" fill="#FF7000"/>
+  <path d="M116 256 H 196" stroke="#5B6472" stroke-width="10" stroke-linecap="round"/>
+  <path d="M316 256 H 392" stroke="#FF7000" stroke-width="10" stroke-linecap="round" opacity="0.9"/>
+  <!-- proxy diamond -->
+  <path d="M256 176 L 316 256 L 256 336 L 196 256 Z" fill="#20242C" stroke="#5B6472" stroke-width="8"/>
+  <!-- bolt inside the proxy -->
+  <path d="M268 200 L 232 262 H 258 L 244 312 L 286 248 H 260 L 268 200 Z" fill="url(#bolt)"/>
+</svg>

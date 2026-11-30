@@ -1,0 +1,17 @@
+[package]
+name = "vibe-proxy"
+version = "0.1.0"
+edition = "2021"
+description = "Route Mistral API usage to your Vibe & Studio monthly quota — a 0.4 MB RSS local proxy"
+license = "MIT"
+
+[dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
