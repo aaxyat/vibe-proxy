@@ -106,6 +106,18 @@ For every request that passes through:
 
 Non-goals: no config files, no telemetry, no async runtime. The whole thing is one [`src/main.rs`](src/main.rs) you can read in a sitting.
 
+### `/openai` compat route (v0.1.6+)
+
+Mistral's API returns assistant `content` as an **array of parts** (`{"type":"thinking"…}`, `{"type":"text"…}`). OpenCode handles that fine; stricter OpenAI clients (e.g. **Grok CLI**) expect a plain string and crash with a serialization error.
+
+Prefix the path with `/openai` and the proxy flattens responses back to the standard shape — `content: "…"` plus thinking text moved into `reasoning_content` — for both streaming and non-streaming:
+
+```
+base_url = "http://127.0.0.1:8788/openai/v1"   # instead of …/v1
+```
+
+Everything else is identical (key injection, `vibe_code` billing, byte-for-byte paths). The plain `/v1` route is untouched — clients that understand Mistral's native format keep getting it.
+
 ## Does it work?
 
 Measured on an Education (student Pro) plan, same API key, same model (`mistral-large-4-0`), reading the plan page after each call:
@@ -148,6 +160,9 @@ vibe-proxy login
 #    - 요청에 Authorization 이 없으면 저장한 키를 자동으로 붙인다
 #    - chat/completions 에 metadata.call_source="vibe_code" 를 주입해서
 #      사용량이 월 $15 API 크레딧이 아니라 월 $150 Vibe & Studio 칸에서 차감된다
+#    - 일부 클라이언트(grok CLI 등)는 Mistral의 content 파트 배열을 못 받아들이면
+#      base URL 을 http://127.0.0.1:8788/openai/v1 로 — 응답을 표준 문자열 형태로
+#      재구성해 준다(content 문자열 + reasoning_content)
 ```
 
 `vibe-proxy on`·`off` 로 켜고 끄고, `state` 로 확인. 업데이트는 설치 스크립트 재실행 또는 `vibe-proxy update`. 로그: `journalctl --user -u vibe-proxy -f`

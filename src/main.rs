@@ -4,6 +4,11 @@
 //! Mistral 플랜 사용량이 월 $15 API 크레딧 대신 월 $150 Vibe & Studio 할당량에서
 //! 차감되게 한다(2026-11-30 실측 기준, 비공식 동작 — README 참고).
 //!
+//! /openai 접두 경로(예: base_url …/openai/v1)는 업스트림에 /v1 로 보내고
+//! 응답의 content 파트 배열을 표준 문자열로 재구성한다(content 문자열 +
+//! reasoning_content). grok CLI 처럼 Mistral 원형을 못 받아들이는 클라이언트용.
+//! 기존 /v1 경로는 바이트 단위 통과 그대로.
+//!
 //! 설계(메모리 최적화): std 동기 소켓 + rustls + serde_json. 비동기 런타임 없음.
 //! 스레드-per-접속(스택 256KB), 업스트림은 요청마다 새 연결, 응답은 청크 스트리밍.
 //! idle systemd 메모리 ≈ 0.4MB.
@@ -985,6 +990,189 @@ fn inject_metadata(body: &[u8]) -> Option<Vec<u8>> {
     serde_json::to_vec(&serde_json::Value::Object(obj)).ok()
 }
 
+/// /openai 호환 경로의 응답 릴레이.
+/// SSE 라면 줄 단위로 변환해 흘려보내고, 아니면 본문 전체를 모아 한 번에 변환한다.
+fn compat_relay<R: BufRead>(
+    ureader: &mut R,
+    ucl: Option<u64>,
+    uchunked: bool,
+    sse: bool,
+    writer: &mut TcpStream,
+) -> std::io::Result<u64> {
+    let mut total: u64 = 0;
+    let mut buf = vec![0u8; 16384];
+    let mut plain: Vec<u8> = Vec::new();
+    let mut line: Vec<u8> = Vec::new();
+
+    let mut on_payload = |payload: &[u8], writer: &mut TcpStream| -> std::io::Result<()> {
+        if sse {
+            line.extend_from_slice(payload);
+            while let Some(pos) = line.iter().position(|&b| b == b'\n') {
+                let l: Vec<u8> = line.drain(..=pos).collect();
+                let out = transform_sse_line(&l);
+                write_chunk(writer, &out)?;
+            }
+        } else {
+            plain.extend_from_slice(payload);
+        }
+        Ok(())
+    };
+
+    if let Some(cl) = ucl {
+        let mut left = cl;
+        while left > 0 {
+            let want = buf.len().min(left as usize);
+            let n = ureader.read(&mut buf[..want])?;
+            if n == 0 {
+                break;
+            }
+            on_payload(&buf[..n], writer)?;
+            total += n as u64;
+            left -= n as u64;
+        }
+    } else if uchunked {
+        loop {
+            let szline = read_line_capped(ureader, 1024)?;
+            let sz = usize::from_str_radix(
+                szline
+                    .trim_end_matches(['\r', '\n'])
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim(),
+                16,
+            )
+            .unwrap_or(0);
+            if sz == 0 {
+                loop {
+                    let tl = read_line_capped(ureader, 1024)?;
+                    if tl.is_empty() || tl.trim_end_matches(['\r', '\n']).is_empty() {
+                        break;
+                    }
+                }
+                break;
+            }
+            let mut chunk = vec![0u8; sz];
+            ureader.read_exact(&mut chunk)?;
+            on_payload(&chunk, writer)?;
+            total += sz as u64;
+            let _ = read_line_capped(ureader, 16)?;
+        }
+    } else {
+        loop {
+            let n = ureader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            on_payload(&buf[..n], writer)?;
+            total += n as u64;
+        }
+    }
+
+    if sse {
+        if !line.is_empty() {
+            let out = transform_sse_line(&line);
+            write_chunk(writer, &out)?;
+        }
+    } else if !plain.is_empty() {
+        let out = match transform_json_body(&plain) {
+            Some(v) => v,
+            None => plain,
+        };
+        write_chunk(writer, &out)?;
+    }
+    Ok(total)
+}
+
+/// choices[].delta / choices[].message 의 content 파트 배열을 표준 문자열로 평탄화한다.
+/// text 파트는 content 로, thinking 파트는 reasoning_content 로 합친다.
+fn flatten_target(target: &mut serde_json::Value) {
+    let parts: Vec<serde_json::Value> = {
+        let obj = match target.as_object() {
+            Some(o) => o,
+            None => return,
+        };
+        match obj.get("content") {
+            Some(serde_json::Value::Array(a)) => a.clone(),
+            _ => return, // 이미 문자열이면 그대로
+        }
+    };
+    let mut text = String::new();
+    let mut thinking = String::new();
+    for part in &parts {
+        let po = match part.as_object() {
+            Some(o) => o,
+            None => continue,
+        };
+        match po.get("type").and_then(|t| t.as_str()) {
+            Some("text") => {
+                if let Some(t) = po.get("text").and_then(|t| t.as_str()) {
+                    text.push_str(t);
+                }
+            }
+            Some("thinking") => {
+                if let Some(items) = po.get("thinking").and_then(|i| i.as_array()) {
+                    for it in items {
+                        if let Some(t) = it.get("text").and_then(|t| t.as_str()) {
+                            thinking.push_str(t);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let obj = match target.as_object_mut() {
+        Some(o) => o,
+        None => return,
+    };
+    obj.insert("content".into(), serde_json::Value::String(text));
+    if !thinking.is_empty() {
+        obj.insert("reasoning_content".into(), serde_json::Value::String(thinking));
+    }
+}
+
+fn transform_openai_json(v: &mut serde_json::Value) {
+    let choices = match v.get_mut("choices").and_then(|c| c.as_array_mut()) {
+        Some(c) => c,
+        None => return,
+    };
+    for choice in choices.iter_mut() {
+        for key in ["delta", "message"] {
+            if let Some(t) = choice.get_mut(key) {
+                flatten_target(t);
+            }
+        }
+    }
+}
+
+fn transform_json_body(body: &[u8]) -> Option<Vec<u8>> {
+    let mut v = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    transform_openai_json(&mut v);
+    serde_json::to_vec(&v).ok()
+}
+
+/// SSE 한 줄(data: {...})을 변환한다. data 줄이 아니거나 파식이 안 되면 원본 그대로.
+fn transform_sse_line(line: &[u8]) -> Vec<u8> {
+    let s = match std::str::from_utf8(line) {
+        Ok(s) => s,
+        Err(_) => return line.to_vec(),
+    };
+    if !s.starts_with("data:") {
+        return line.to_vec();
+    }
+    let payload = s[5..].trim();
+    if payload.is_empty() || payload == "[DONE]" {
+        return line.to_vec();
+    }
+    let mut v = match serde_json::from_str::<serde_json::Value>(payload) {
+        Ok(v) => v,
+        Err(_) => return line.to_vec(),
+    };
+    transform_openai_json(&mut v);
+    format!("data: {}\n", v).into_bytes()
+}
+
 fn forward_one(
     head: &RequestHead,
     body: &[u8],
@@ -992,6 +1180,15 @@ fn forward_one(
     writer: &mut TcpStream,
 ) -> std::io::Result<()> {
     let started = std::time::Instant::now();
+
+    // 호환 경로: /openai/v1/... → 업스트림엔 /v1/... 로 보내고,
+    // 응답의 content 파트 배열을 표준 문자열로 재구성해 돌려준다.
+    let compat = head.path.starts_with("/openai");
+    let up_path: &str = if compat {
+        head.path.strip_prefix("/openai").unwrap_or("")
+    } else {
+        head.path.as_str()
+    };
 
     // 주입: POST + chat/completions + 비어있지 않은 본문
     let injected_vec = if head.method == "POST"
@@ -1009,7 +1206,7 @@ fn forward_one(
 
     let mut req = Vec::with_capacity(1024 + send_body.len());
     req.extend_from_slice(
-        format!("{} {} HTTP/1.1\r\n", head.method, head.path).as_bytes(),
+        format!("{} {} HTTP/1.1\r\n", head.method, up_path).as_bytes(),
     );
     for (k, v) in &head.headers {
         let lower = k.to_ascii_lowercase();
@@ -1098,7 +1295,12 @@ fn forward_one(
 
     let mut total: u64 = 0;
     let mut buf = vec![0u8; 16384];
-    if let Some(cl) = ucl {
+    let sse = header_get(&uheaders, "content-type")
+        .map(|v| v.to_ascii_lowercase().contains("text/event-stream"))
+        .unwrap_or(false);
+    if compat {
+        total = compat_relay(&mut ureader, ucl, uchunked, sse, writer)?;
+    } else if let Some(cl) = ucl {
         let mut left = cl;
         while left > 0 {
             let want = buf.len().min(left as usize);
@@ -1152,13 +1354,14 @@ fn forward_one(
     writer.flush()?;
 
     eprintln!(
-        "proxy {} {} -> {} bytes={} injected={} key={} {:?}ms",
+        "proxy {} {} -> {} bytes={} injected={} key={} compat={} {:?}ms",
         head.method,
         head.path,
         status,
         total,
         injected as u8,
         key_injected as u8,
+        compat as u8,
         started.elapsed().as_millis()
     );
     Ok(())
