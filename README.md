@@ -75,6 +75,16 @@ No key in the request? The proxy attaches the one you stored. Bring your own `Au
 
 **Other clients** — use `http://127.0.0.1:8788/v1` as the base URL and `mistral-large-4-0`, `mistral-medium-latest`, `zai-glm-5-3`, … as model names. If your tool wants a key, paste your Vibe API key; it rides along unchanged.
 
+**Claude Code** — it speaks the Anthropic Messages API, so point it at the `/claude` route:
+
+```bash
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8788/claude
+export ANTHROPIC_API_KEY=<your Mistral Vibe key>   # sent as x-api-key → forwarded as Bearer
+claude
+```
+
+`claude-*` model names are mapped to Mistral models for you (`mistral-large-4-0`, `claude-*haiku*` → `mistral-medium-latest`); see [`/claude` compat route](#claude-compat-route-v018).
+
 ## Commands
 
 | Command | What it does |
@@ -119,6 +129,36 @@ base_url = "http://127.0.0.1:8788/openai/v1"   # instead of …/v1
 It also strips fields Mistral forbids from echoing back (`model_id`, `reasoning_content` in request `messages` — Mistral answers `422 extra_forbidden` to its own round-tripped fields, which is exactly what a verbatim client like Grok CLI sends on turn 2+).
 
 Everything else is identical (key injection, `vibe_code` billing, byte-for-byte paths). The plain `/v1` route is untouched — clients that understand Mistral's native format keep getting it.
+
+### `/claude` compat route (v0.1.8+)
+
+Anthropic-API clients — **Claude Code**, the Anthropic SDK, OpenCode's `anthropic` provider — talk in Messages API, not chat/completions. Prefix the path with `/claude` and the proxy translates both ways:
+
+```
+base_url = "http://127.0.0.1:8788/claude"   # → …/claude/v1/messages
+```
+
+| Anthropic request | → Mistral |
+|---|---|
+| `system`, text `messages` | `system` / `user` / `assistant` messages |
+| `tool_use` / `tool_result` blocks | `tool_calls` / `role:"tool"` messages |
+| `tools[].input_schema`, `tool_choice` (`any` → `required`, `{"type":"tool"}` → named function) | OpenAI `tools` / `tool_choice` |
+| `image` blocks (base64 or URL) | `image_url` parts (data URL) |
+| `stop_sequences`, `temperature`, `top_p`, `top_k`, `max_tokens`, `stream` | same names / `stop` |
+| `thinking` blocks in history, `metadata.user_id`, `anthropic-*` headers, `cache_control` | dropped — Mistral rejects them (`422 extra_forbidden`) |
+| `x-api-key` header | `Authorization: Bearer …` (the stored key is used only if neither is present) |
+
+| Mistral response | → Anthropic |
+|---|---|
+| text / `thinking` content parts | `text` / `thinking` content blocks (thinking gets a placeholder `signature`) |
+| `tool_calls` | `tool_use` block, `stop_reason: "tool_use"`, `input` parsed from the arguments JSON |
+| SSE stream (requested with `include_usage`) | `message_start → content_block_start/delta/stop … → message_delta → message_stop` |
+| `finish_reason` | `end_turn` / `max_tokens` / `refusal` / `tool_use` |
+| errors | `{"type":"error","error":{"type":"authentication_error"\|…,"message":…}}` with the upstream status |
+
+Model names: `claude-*` is mapped to a Mistral model — `mistral-large-4-0` by default, `mistral-medium-latest` for `claude-*haiku*` (Claude Code's background tasks). Override in the service environment with `VIBE_PROXY_CLAUDE_MODEL` / `VIBE_PROXY_CLAUDE_FAST_MODEL`, or name a Mistral model directly (`ANTHROPIC_MODEL=mistral-medium-latest`) — anything not starting with `claude` passes through untouched.
+
+`POST …/v1/messages/count_tokens` (Claude Code calls it to decide when to compact) is answered locally with an estimate — no upstream call. In streaming, `message_start` carries that estimate and `message_delta` the exact counts from Mistral's `usage`. Other paths under `/claude` (e.g. `/claude/v1/models`) pass through like `/openai`.
 
 ## Does it work?
 
@@ -165,6 +205,9 @@ vibe-proxy login
 #    - 일부 클라이언트(grok CLI 등)는 Mistral의 content 파트 배열을 못 받아들이면
 #      base URL 을 http://127.0.0.1:8788/openai/v1 로 — 응답을 표준 문자열 형태로
 #      재구성해 준다(content 문자열 + reasoning_content)
+#    - Claude Code 는 ANTHROPIC_BASE_URL 을 http://127.0.0.1:8788/claude 로 —
+#      Anthropic Messages API 를 Mistral chat/completions 로 왕복 번역해 준다
+#      (claude-* 모델명은 mistral-large-4-0, haiku 계열은 mistral-medium-latest 로)
 ```
 
 `vibe-proxy on`·`off` 로 켜고 끄고, `state` 로 확인. 업데이트는 설치 스크립트 재실행 또는 `vibe-proxy update`. 로그: `journalctl --user -u vibe-proxy -f`

@@ -11,6 +11,13 @@
 //! messages 에서 제거해 다턴 왕복 422 를 막는다.
 //! 기존 /v1 경로는 바이트 단위 통과 그대로.
 //!
+//! /claude 접두 경로(예: ANTHROPIC_BASE_URL …/claude)는 Anthropic Messages API 를
+//! Mistral chat/completions 로 왕복 번역한다 — Claude Code 나 anthropic 프로바이더용.
+//! 요청은 화이트리스트 방식으로 옮기고(tool_use/tool_result/image/text), 응답은
+//! SSE 이든 아니든 Anthropic 형식(message_start → content_block_* → message_delta →
+//! message_stop)으로 되돌린다. Mistral 의 thinking 파트는 thinking 블록으로,
+//! 오류는 {"type":"error",…} 로. count_tokens 는 로컬 추정으로 응답한다.
+//!
 //! 설계(메모리 최적화): std 동기 소켓 + rustls + serde_json. 비동기 런타임 없음.
 //! 스레드-per-접속(스택 256KB), 업스트림은 요청마다 새 연결, 응답은 청크 스트리밍.
 //! idle systemd 메모리 ≈ 0.4MB.
@@ -153,7 +160,11 @@ fn print_usage() {
 
 options  --host / --port   install and run only (default 127.0.0.1:8788)
          --key             login only (omit to type it, hidden)
-env      PORT · VIBE_PROXY_HOST · VIBE_PROXY_UPSTREAM · VIBE_PROXY_KEY_FILE",
+routes   /v1      Mistral native, byte-for-byte
+         /openai  …/openai/v1  responses flattened to OpenAI shape (grok CLI 등)
+         /claude  …/claude     Anthropic Messages API translated (Claude Code 등)
+env      PORT · VIBE_PROXY_HOST · VIBE_PROXY_UPSTREAM · VIBE_PROXY_KEY_FILE
+         VIBE_PROXY_CLAUDE_MODEL · VIBE_PROXY_CLAUDE_FAST_MODEL",
         VERSION
     );
 }
@@ -1019,7 +1030,33 @@ fn compat_prepare_body(body: &[u8]) -> Option<Vec<u8>> {
     serde_json::to_vec(&serde_json::Value::Object(obj)).ok()
 }
 
-/// /openai 호환 경로의 응답 릴레이.
+/// 응답 본문 변환기: SSE 는 줄 단위(line/end), 아니면 본문 전체(body).
+/// 기본 구현은 무변환 통과.
+trait LineTransform {
+    fn line(&mut self, l: &[u8]) -> Vec<u8> {
+        l.to_vec()
+    }
+    fn end(&mut self) -> Vec<u8> {
+        Vec::new()
+    }
+    fn body(&mut self, b: &[u8]) -> Vec<u8> {
+        b.to_vec()
+    }
+}
+
+/// /openai: content 파트 배열을 표준 문자열로 평탄화.
+struct OpenaiTransform;
+
+impl LineTransform for OpenaiTransform {
+    fn line(&mut self, l: &[u8]) -> Vec<u8> {
+        transform_sse_line(l)
+    }
+    fn body(&mut self, b: &[u8]) -> Vec<u8> {
+        transform_json_body(b).unwrap_or_else(|| b.to_vec())
+    }
+}
+
+/// 호환 경로의 응답 릴레이.
 /// SSE 라면 줄 단위로 변환해 흘려보내고, 아니면 본문 전체를 모아 한 번에 변환한다.
 fn compat_relay<R: BufRead>(
     ureader: &mut R,
@@ -1027,6 +1064,7 @@ fn compat_relay<R: BufRead>(
     uchunked: bool,
     sse: bool,
     writer: &mut TcpStream,
+    tr: &mut dyn LineTransform,
 ) -> std::io::Result<u64> {
     let mut total: u64 = 0;
     let mut buf = vec![0u8; 16384];
@@ -1038,8 +1076,12 @@ fn compat_relay<R: BufRead>(
             line.extend_from_slice(payload);
             while let Some(pos) = line.iter().position(|&b| b == b'\n') {
                 let l: Vec<u8> = line.drain(..=pos).collect();
-                let out = transform_sse_line(&l);
-                write_chunk(writer, &out)?;
+                // 변환 결과가 빈 줄(흘려보낸 이벤트 등)이면 쓰지 않는다 —
+                // 빈 청크는 곧 청크 본문의 끝("0\r\n\r\n")이라 응답이 끊긴다
+                let out = tr.line(&l);
+                if !out.is_empty() {
+                    write_chunk(writer, &out)?;
+                }
             }
         } else {
             plain.extend_from_slice(payload);
@@ -1100,14 +1142,17 @@ fn compat_relay<R: BufRead>(
 
     if sse {
         if !line.is_empty() {
-            let out = transform_sse_line(&line);
-            write_chunk(writer, &out)?;
+            let out = tr.line(&line);
+            if !out.is_empty() {
+                write_chunk(writer, &out)?;
+            }
+        }
+        let tail = tr.end();
+        if !tail.is_empty() {
+            write_chunk(writer, &tail)?;
         }
     } else if !plain.is_empty() {
-        let out = match transform_json_body(&plain) {
-            Some(v) => v,
-            None => plain,
-        };
+        let out = tr.body(&plain);
         write_chunk(writer, &out)?;
     }
     Ok(total)
@@ -1202,6 +1247,716 @@ fn transform_sse_line(line: &[u8]) -> Vec<u8> {
     format!("data: {}\n", v).into_bytes()
 }
 
+// ---------------------------------------------------------------------------
+// /claude 호환 경로: Anthropic Messages API ↔ Mistral chat/completions 왕복 변환
+// ---------------------------------------------------------------------------
+
+use serde_json::{json, Map, Value};
+
+/// 클라이언트가 요청한 모델 이름 가운데 claude-* 를 바꿔 넣을 기본 Mistral 모델.
+/// haiku 계열(Claude Code 의 보조 작업용)은 더 가벼운 쪽으로.
+const DEFAULT_CLAUDE_MODEL: &str = "mistral-large-4-0";
+const DEFAULT_CLAUDE_FAST_MODEL: &str = "mistral-medium-latest";
+/// Claude Code 등이 thinking 블록의 signature 를 요구해 채워 넣는 더미(base64 "vibe-proxy").
+const DUMMY_SIGNATURE: &str = "dmliZS1wcm94eQ==";
+
+/// /claude/v1/messages 요청을 번역한 결과.
+struct ClaudeReq {
+    /// 업스트림으로 보낼 Mistral chat/completions 본문
+    upstream: Vec<u8>,
+    stream: bool,
+    /// 클라이언트가 요청한 모델 이름 — 응답에 그대로 되돌린다
+    model: String,
+    /// streaming message_start 용 입력 토큰 추정치(업스트림 usage 가 오면 대체)
+    input_tokens: u64,
+}
+
+/// claude-* 모델명은 기본 Mistral 모델로 바꾼다. 환경변수 VIBE_PROXY_CLAUDE_MODEL ·
+/// VIBE_PROXY_CLAUDE_FAST_MODEL 로 재정의. 그 외 이름(Mistral 모델명)은 그대로 통과.
+fn claude_map_model(model: &str) -> String {
+    let lower = model.to_ascii_lowercase();
+    if !lower.starts_with("claude") {
+        return model.to_string();
+    }
+    let haiku = lower.contains("haiku");
+    let env = if haiku { "VIBE_PROXY_CLAUDE_FAST_MODEL" } else { "VIBE_PROXY_CLAUDE_MODEL" };
+    std::env::var(env)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| {
+            if haiku { DEFAULT_CLAUDE_FAST_MODEL.into() } else { DEFAULT_CLAUDE_MODEL.into() }
+        })
+}
+
+fn vstr<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v.get(key).and_then(Value::as_str)
+}
+
+/// 텍스트 블록 배열(system, tool_result.content 등)의 text 를 줄바꿈으로 잇는다.
+/// cache_control 같은 부가 필드는 자연히 버려진다.
+fn blocks_text(blocks: &[Value]) -> String {
+    let mut out = String::new();
+    for b in blocks {
+        if vstr(b, "type") == Some("text") {
+            join_text(&mut out, vstr(b, "text").unwrap_or(""));
+        }
+    }
+    out
+}
+
+fn join_text(out: &mut String, t: &str) {
+    if t.is_empty() {
+        return;
+    }
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out.push_str(t);
+}
+
+/// Anthropic image 블록 → Mistral 이미지 파트. image_url 은 문자열(Mistral 원형,
+/// OpenAI 의 {url:{…}} 도 받아지지만 원형을 쓴다).
+fn anthropic_image(b: &Value) -> Option<Value> {
+    let src = b.get("source")?;
+    let url = match vstr(src, "type")? {
+        "base64" => format!("data:{};base64,{}", vstr(src, "media_type")?, vstr(src, "data")?),
+        "url" => vstr(src, "url")?.to_string(),
+        _ => return None,
+    };
+    Some(json!({ "type": "image_url", "image_url": url }))
+}
+
+/// Anthropic messages[] 한 항목을 OpenAI 형식 메시지(들)로 바꿔 out 에 추가한다.
+/// assistant 의 tool_use → tool_calls, user 의 tool_result → role:"tool" 메시지.
+/// thinking·redacted_thinking·document 블록은 업스트림이 받지 않으므로 버린다.
+fn anthropic_message(m: &Value, out: &mut Vec<Value>) {
+    let role = vstr(m, "role").unwrap_or("user");
+    let content = match m.get("content") {
+        Some(Value::String(s)) => {
+            out.push(json!({ "role": role, "content": s }));
+            return;
+        }
+        Some(Value::Array(a)) => a,
+        _ => return,
+    };
+    let mut text = String::new();
+    let mut parts: Vec<Value> = Vec::new();
+    let mut has_image = false;
+    let mut tool_calls: Vec<Value> = Vec::new();
+    let mut tool_results: Vec<Value> = Vec::new();
+    for b in content {
+        let kind = vstr(b, "type").unwrap_or("");
+        match (role, kind) {
+            ("assistant", "text") => join_text(&mut text, vstr(b, "text").unwrap_or("")),
+            ("assistant", "tool_use") => {
+                let args = match b.get("input") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(other) => other.to_string(),
+                    None => "{}".to_string(),
+                };
+                tool_calls.push(json!({
+                    "id": vstr(b, "id").unwrap_or("toolu_0"),
+                    "type": "function",
+                    "function": { "name": vstr(b, "name").unwrap_or(""), "arguments": args }
+                }));
+            }
+            // user 쪽은 블록 순서를 지킨다(이미지 앞뒤의 텍스트가 바뀌지 않게)
+            ("user", "text") => parts.push(json!({ "type": "text", "text": vstr(b, "text").unwrap_or("") })),
+            ("user", "image") => {
+                if let Some(p) = anthropic_image(b) {
+                    parts.push(p);
+                    has_image = true;
+                }
+            }
+            ("user", "tool_result") => {
+                let c = match b.get("content") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(Value::Array(a)) => blocks_text(a),
+                    _ => String::new(),
+                };
+                tool_results.push(json!({
+                    "role": "tool",
+                    "tool_call_id": vstr(b, "tool_use_id").unwrap_or(""),
+                    "content": c
+                }));
+            }
+            _ => {}
+        }
+    }
+    if role == "assistant" {
+        let mut m = Map::new();
+        m.insert("role".into(), json!("assistant"));
+        m.insert("content".into(), Value::String(text));
+        if !tool_calls.is_empty() {
+            m.insert("tool_calls".into(), Value::Array(tool_calls));
+        }
+        out.push(Value::Object(m));
+    } else {
+        // tool 메시지가 먼저 오고, 남은 텍스트·이미지는 user 메시지로 이어진다
+        out.extend(tool_results);
+        if has_image {
+            // 이미지가 섞이면 파트 배열(빈 텍스트 파트는 뺀다), 아니면 문자열
+            parts.retain(|p| p["type"] != "text" || p["text"].as_str().map_or(false, |t| !t.is_empty()));
+            out.push(json!({ "role": "user", "content": parts }));
+        } else {
+            let text = blocks_text(&parts);
+            if !text.is_empty() {
+                out.push(json!({ "role": "user", "content": text }));
+            }
+        }
+    }
+}
+
+/// 토큰 추정: 한글·CJK·가나는 글자당 1, 나머지는 4 글자당 1.
+/// count_tokens 과 streaming message_start 용 근사치 — 정확한 값은 업스트림 usage 로 대체.
+fn estimate_tokens(s: &str) -> u64 {
+    let (dense, other) = s.chars().fold((0u64, 0u64), |(d, o), c| {
+        if is_dense_script(c) { (d + 1, o) } else { (d, o + 1) }
+    });
+    dense + (other + 3) / 4
+}
+
+fn is_dense_script(c: char) -> bool {
+    matches!(c,
+        '\u{1100}'..='\u{11FF}'      // 한글 자모
+        | '\u{3130}'..='\u{318F}'    // 호환 자모
+        | '\u{AC00}'..='\u{D7AF}'    // 한글 완성형
+        | '\u{3040}'..='\u{30FF}'    // 가나
+        | '\u{3400}'..='\u{9FFF}'    // 한자
+        | '\u{F900}'..='\u{FAFF}'    // 한자 호환
+        | '\u{20000}'..='\u{2FFFF}'  // 한자 확장
+    )
+}
+
+/// 요청 전체(system + tools + messages)의 입력 토큰 추정. JSON 을 그대로 세어
+/// 실제보다 약간 크게 나온다 — 압축 시점 판단은 과소추정보다 과대추정이 안전하다.
+fn estimate_input_tokens(obj: &Map<String, Value>) -> u64 {
+    let mut n = 0;
+    for key in ["system", "tools"] {
+        if let Some(x) = obj.get(key) {
+            n += estimate_tokens(&x.to_string());
+        }
+    }
+    if let Some(msgs) = obj.get("messages").and_then(Value::as_array) {
+        for m in msgs {
+            n += 4 + estimate_tokens(&m.to_string());
+        }
+    }
+    n
+}
+
+/// Anthropic Messages 요청 본문 → Mistral chat/completions 본문.
+/// 화이트리스트 방식: 아는 필드만 옮기고 나머지(thinking·metadata·betas 등)는 버려서
+/// 업스트림 422 를 막는다. Anthropic 요청이 아니면 None.
+fn anthropic_to_openai(body: &[u8]) -> Option<ClaudeReq> {
+    let v: Value = serde_json::from_slice(body).ok()?;
+    let obj = v.as_object()?;
+    let requested = vstr(&v, "model").unwrap_or("claude").to_string();
+    let stream = v.get("stream").and_then(Value::as_bool).unwrap_or(false);
+
+    let mut up = Map::new();
+    up.insert("model".into(), json!(claude_map_model(&requested)));
+    for k in ["max_tokens", "temperature", "top_p", "top_k"] {
+        if let Some(x) = obj.get(k).filter(|x| x.is_number()) {
+            up.insert(k.into(), x.clone());
+        }
+    }
+    if let Some(ss) = v.get("stop_sequences").and_then(Value::as_array) {
+        let ss: Vec<&str> = ss.iter().filter_map(Value::as_str).collect();
+        if !ss.is_empty() {
+            up.insert("stop".into(), json!(ss));
+        }
+    }
+    let mut msgs: Vec<Value> = Vec::new();
+    if let Some(sys) = obj.get("system") {
+        let t = match sys {
+            Value::String(s) => s.clone(),
+            Value::Array(a) => blocks_text(a),
+            _ => String::new(),
+        };
+        if !t.is_empty() {
+            msgs.push(json!({ "role": "system", "content": t }));
+        }
+    }
+    for m in v.get("messages").and_then(Value::as_array)? {
+        anthropic_message(m, &mut msgs);
+    }
+    up.insert("messages".into(), Value::Array(msgs));
+
+    if let Some(tools) = v.get("tools").and_then(Value::as_array).filter(|a| !a.is_empty()) {
+        let fns: Vec<Value> = tools
+            .iter()
+            .filter_map(|t| {
+                Some(json!({
+                    "type": "function",
+                    "function": {
+                        "name": vstr(t, "name")?,
+                        "description": vstr(t, "description").unwrap_or(""),
+                        "parameters": t.get("input_schema").cloned()
+                            .unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
+                    }
+                }))
+            })
+            .collect();
+        up.insert("tools".into(), Value::Array(fns));
+        let tc = v.get("tool_choice");
+        let tc = match tc.and_then(|c| vstr(c, "type")) {
+            Some("any") => json!("required"),
+            Some("none") => json!("none"),
+            Some("tool") => json!({ "type": "function", "function": { "name": tc.and_then(|c| vstr(c, "name")).unwrap_or("") } }),
+            _ => json!("auto"),
+        };
+        up.insert("tool_choice".into(), tc);
+    }
+    if stream {
+        up.insert("stream".into(), json!(true));
+        // 마지막 청크에 usage 를 싣게 한다 — message_delta 의 토큰 수에 쓴다
+        up.insert("stream_options".into(), json!({ "include_usage": true }));
+    }
+    up.insert("metadata".into(), json!({ "call_source": "vibe_code" }));
+
+    Some(ClaudeReq {
+        upstream: serde_json::to_vec(&Value::Object(up)).ok()?,
+        stream,
+        model: requested,
+        input_tokens: estimate_input_tokens(obj),
+    })
+}
+
+/// POST …/messages/count_tokens — 업스트림 호출 없이 로컬 추정으로 응답.
+fn anthropic_count_tokens(body: &[u8]) -> Vec<u8> {
+    let n = serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|v| v.as_object().map(estimate_input_tokens))
+        .unwrap_or(0);
+    json!({ "input_tokens": n }).to_string().into_bytes()
+}
+
+/// Mistral 의 content(문자열 또는 파트 배열)을 (kind, text) 목록으로 평탄화.
+/// thinking 파트는 thinking:[{type:"text",text}] 배열, text 파트는 text 문자열.
+fn content_parts(c: &Value) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    match c {
+        Value::String(s) => {
+            if !s.is_empty() {
+                out.push(("text", s.clone()));
+            }
+        }
+        Value::Array(parts) => {
+            for p in parts {
+                match vstr(p, "type") {
+                    Some("text") => {
+                        if let Some(t) = vstr(p, "text").filter(|t| !t.is_empty()) {
+                            out.push(("text", t.to_string()));
+                        }
+                    }
+                    Some("thinking") => {
+                        let mut s = String::new();
+                        if let Some(items) = p.get("thinking").and_then(Value::as_array) {
+                            for it in items {
+                                if let Some(t) = vstr(it, "text") {
+                                    s.push_str(t);
+                                }
+                            }
+                        }
+                        if !s.is_empty() {
+                            out.push(("thinking", s));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// usage 를 (입력, 출력) 토큰으로. OpenAI(prompt/completion)·Mistral(input/output) 양쪽 이름 다룸.
+fn usage_pair(u: Option<&Value>) -> Option<(u64, Option<u64>)> {
+    let u = u?.as_object()?;
+    let inp = u.get("prompt_tokens").or_else(|| u.get("input_tokens")).and_then(Value::as_u64)?;
+    let out = u.get("completion_tokens").or_else(|| u.get("output_tokens")).and_then(Value::as_u64);
+    Some((inp, out))
+}
+
+/// OpenAI finish_reason → Anthropic stop_reason. tool_use 블록이 있으면 항상 tool_use.
+fn stop_reason(finish: Option<&str>, has_tool: bool) -> &'static str {
+    if has_tool {
+        return "tool_use";
+    }
+    match finish {
+        Some("length") => "max_tokens",
+        Some("content_filter") => "refusal",
+        _ => "end_turn",
+    }
+}
+
+/// 같은 종류의 연속 블록은 하나로 합친다(thinking → text 순서는 유지).
+fn push_block(content: &mut Vec<Value>, kind: &str, text: &str) {
+    if let Some(last) = content.last_mut() {
+        if vstr(last, "type") == Some(kind) {
+            let key = if kind == "thinking" { "thinking" } else { "text" };
+            if let Some(Value::String(s)) = last.get_mut(key) {
+                s.push_str(text);
+                return;
+            }
+        }
+    }
+    content.push(match kind {
+        "thinking" => json!({ "type": "thinking", "thinking": text, "signature": DUMMY_SIGNATURE }),
+        _ => json!({ "type": "text", "text": text }),
+    });
+}
+
+/// Mistral chat/completions 응답 → Anthropic Messages 응답. 파싱이 안 되면 None(원본 통과).
+fn openai_to_anthropic(body: &[u8], model: &str) -> Option<Vec<u8>> {
+    let v: Value = serde_json::from_slice(body).ok()?;
+    let choice = v.get("choices")?.as_array()?.first()?;
+    let msg = choice.get("message")?;
+    let mut content: Vec<Value> = Vec::new();
+    for (kind, text) in content_parts(msg.get("content").unwrap_or(&Value::Null)) {
+        push_block(&mut content, kind, &text);
+    }
+    let mut has_tool = false;
+    if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
+        for tc in tcs {
+            has_tool = true;
+            let f = tc.get("function");
+            content.push(json!({
+                "type": "tool_use",
+                "id": vstr(tc, "id").unwrap_or("toolu_0"),
+                "name": f.and_then(|f| vstr(f, "name")).unwrap_or(""),
+                "input": f.and_then(|f| vstr(f, "arguments"))
+                    .and_then(|a| serde_json::from_str::<Value>(a).ok())
+                    .unwrap_or_else(|| json!({})),
+            }));
+        }
+    }
+    let (inp, out) = usage_pair(v.get("usage")).unwrap_or((0, None));
+    let out_body = json!({
+        "id": format!("msg_{}", vstr(&v, "id").unwrap_or("vibeproxy")),
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": content,
+        "stop_reason": stop_reason(vstr(choice, "finish_reason"), has_tool),
+        "stop_sequence": null,
+        "usage": {
+            "input_tokens": inp,
+            "output_tokens": out.unwrap_or(0),
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 0,
+        },
+    });
+    serde_json::to_vec(&out_body).ok()
+}
+
+/// Mistral SSE → Anthropic Messages SSE 상태 기계.
+/// 들어오는 것: 업스트림 data: 한 줄. 내보내는 것: Anthropic 이벤트(event:/data: 쌍) 바이트.
+struct ClaudeStream {
+    model: String,
+    input_tokens: u64,
+    started: bool,
+    stopped: bool,
+    /// 현재 열린 블록: (종류 "text"|"thinking"|"tool", 블록 번호)
+    cur: Option<(&'static str, u64)>,
+    next_index: u64,
+    /// OpenAI tool_calls index → 블록 번호
+    tool_blocks: Vec<(u64, u64)>,
+    has_tool: bool,
+    finish: Option<String>,
+    out_tokens: Option<u64>,
+    out_chars: usize,
+}
+
+impl ClaudeStream {
+    fn new(req: &ClaudeReq) -> Self {
+        ClaudeStream {
+            model: req.model.clone(),
+            input_tokens: req.input_tokens,
+            started: false,
+            stopped: false,
+            cur: None,
+            next_index: 0,
+            tool_blocks: Vec::new(),
+            has_tool: false,
+            finish: None,
+            out_tokens: None,
+            out_chars: 0,
+        }
+    }
+
+    fn event(name: &str, data: Value) -> Vec<u8> {
+        format!("event: {}\ndata: {}\n\n", name, data).into_bytes()
+    }
+
+    fn start(&mut self, id: &str) -> Vec<u8> {
+        self.started = true;
+        let id = if id.is_empty() { "vibeproxy" } else { id };
+        Self::event(
+            "message_start",
+            json!({
+                "type": "message_start",
+                "message": {
+                    "id": format!("msg_{}", id),
+                    "type": "message",
+                    "role": "assistant",
+                    "model": self.model,
+                    "content": [],
+                    "stop_reason": null,
+                    "stop_sequence": null,
+                    "usage": {
+                        "input_tokens": self.input_tokens,
+                        "output_tokens": 0,
+                        "cache_creation_input_tokens": 0,
+                        "cache_read_input_tokens": 0,
+                    },
+                },
+            }),
+        )
+    }
+
+    /// 종류가 바뀌면 현재 블록을 닫고 새 블록을 연다. 이미 같은 종류면 아무것도 안 함.
+    fn switch(&mut self, kind: &'static str) -> Vec<u8> {
+        if self.cur.map(|(k, _)| k) == Some(kind) {
+            return Vec::new();
+        }
+        let mut out = self.close();
+        let index = self.next_index;
+        self.next_index += 1;
+        let block = match kind {
+            "thinking" => json!({ "type": "thinking", "thinking": "" }),
+            _ => json!({ "type": "text", "text": "" }),
+        };
+        out.extend(Self::event(
+            "content_block_start",
+            json!({ "type": "content_block_start", "index": index, "content_block": block }),
+        ));
+        self.cur = Some((kind, index));
+        out
+    }
+
+    /// 현재 블록을 닫는다(thinking 이면 더미 signature 포함). 열린 것이 없으면 빈 벡터.
+    fn close(&mut self) -> Vec<u8> {
+        let (kind, index) = match self.cur.take() {
+            Some(c) => c,
+            None => return Vec::new(),
+        };
+        let mut out = Vec::new();
+        if kind == "thinking" {
+            out.extend(Self::event(
+                "content_block_delta",
+                json!({ "type": "content_block_delta", "index": index, "delta": { "type": "signature_delta", "signature": DUMMY_SIGNATURE } }),
+            ));
+        }
+        out.extend(Self::event("content_block_stop", json!({ "type": "content_block_stop", "index": index })));
+        out
+    }
+
+    /// tool_calls 델타 하나: 첫 등장이면 tool_use 블록을 열고, arguments 조각은 input_json_delta 로.
+    fn tool_call(&mut self, tc: &Value) -> Vec<u8> {
+        let tc_index = tc.get("index").and_then(Value::as_u64).unwrap_or(0);
+        let mut out = Vec::new();
+        let block = match self.tool_blocks.iter().find(|(i, _)| *i == tc_index) {
+            Some((_, b)) => *b,
+            None => {
+                out.extend(self.close());
+                let b = self.next_index;
+                self.next_index += 1;
+                self.tool_blocks.push((tc_index, b));
+                let id = vstr(tc, "id").filter(|s| !s.is_empty()).unwrap_or("toolu_0");
+                out.extend(Self::event(
+                    "content_block_start",
+                    json!({
+                        "type": "content_block_start",
+                        "index": b,
+                        "content_block": { "type": "tool_use", "id": id, "name": tool_name(tc), "input": {} }
+                    }),
+                ));
+                self.cur = Some(("tool", b));
+                self.has_tool = true;
+                b
+            }
+        };
+        if let Some(args) = tool_args(tc).filter(|a| !a.is_empty()) {
+            self.out_chars += args.len();
+            out.extend(Self::event(
+                "content_block_delta",
+                json!({ "type": "content_block_delta", "index": block, "delta": { "type": "input_json_delta", "partial_json": args } }),
+            ));
+        }
+        out
+    }
+
+    /// 블록을 닫고 message_delta + message_stop. 한 번만(끝 조각과 [DONE] 양쪽에서 불려도 안전).
+    fn finish(&mut self) -> Vec<u8> {
+        if self.stopped {
+            return Vec::new();
+        }
+        self.stopped = true;
+        let mut out = Vec::new();
+        if !self.started {
+            out.extend(self.start(""));
+        }
+        out.extend(self.close());
+        let out_tokens = self.out_tokens.unwrap_or((self.out_chars as u64 + 3) / 4);
+        out.extend(Self::event(
+            "message_delta",
+            json!({
+                "type": "message_delta",
+                "delta": { "stop_reason": stop_reason(self.finish.as_deref(), self.has_tool), "stop_sequence": null },
+                "usage": {
+                    "input_tokens": self.input_tokens,
+                    "output_tokens": out_tokens,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                },
+            }),
+        ));
+        out.extend(Self::event("message_stop", json!({ "type": "message_stop" })));
+        out
+    }
+}
+
+fn tool_name(tc: &Value) -> String {
+    tc.get("function").and_then(|f| vstr(f, "name")).unwrap_or("").to_string()
+}
+
+fn tool_args(tc: &Value) -> Option<String> {
+    tc.get("function").and_then(|f| vstr(f, "arguments")).map(str::to_string)
+}
+
+impl LineTransform for ClaudeStream {
+    fn line(&mut self, line: &[u8]) -> Vec<u8> {
+        let s = match std::str::from_utf8(line) {
+            Ok(s) if s.starts_with("data:") => s,
+            _ => return Vec::new(), // event: 줄·빈 줄·주석은 흘린다
+        };
+        let payload = s[5..].trim();
+        if payload == "[DONE]" {
+            return self.finish();
+        }
+        let v: Value = match serde_json::from_str(payload) {
+            Ok(v) => v,
+            Err(_) => return Vec::new(),
+        };
+        if self.stopped {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+            // 스트림 도중 오류: 열린 블록을 닫고 error 이벤트로 끝낸다
+            if !self.started {
+                out.extend(self.start(vstr(&v, "id").unwrap_or("")));
+            }
+            out.extend(self.close());
+            let msg = err
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| err.get("message").and_then(Value::as_str).map(str::to_string))
+                .unwrap_or_else(|| "upstream error".to_string());
+            out.extend(Self::event("error", json!({ "type": "error", "error": { "type": "api_error", "message": msg } })));
+            self.stopped = true;
+            return out;
+        }
+        if !self.started {
+            out.extend(self.start(vstr(&v, "id").unwrap_or("")));
+        }
+        if let Some((inp, o)) = usage_pair(v.get("usage")) {
+            self.input_tokens = inp;
+            if o.is_some() {
+                self.out_tokens = o;
+            }
+        }
+        if let Some(choice) = v.get("choices").and_then(Value::as_array).and_then(|a| a.first()) {
+            if let Some(delta) = choice.get("delta") {
+                if let Some(parts) = delta.get("content").map(content_parts) {
+                    for (kind, text) in parts {
+                        out.extend(self.switch(kind));
+                        let index = self.cur.map(|(_, i)| i).unwrap_or(0);
+                        let d = if kind == "thinking" {
+                            json!({ "type": "thinking_delta", "thinking": text })
+                        } else {
+                            json!({ "type": "text_delta", "text": text })
+                        };
+                        self.out_chars += text.len();
+                        out.extend(Self::event("content_block_delta", json!({ "type": "content_block_delta", "index": index, "delta": d })));
+                    }
+                }
+                if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
+                    for tc in tcs {
+                        out.extend(self.tool_call(tc));
+                    }
+                }
+            }
+            if let Some(fr) = vstr(choice, "finish_reason") {
+                self.finish = Some(fr.to_string());
+            }
+        }
+        out
+    }
+
+    /// 업스트림이 [DONE] 없이 끊겨도 메시지를 정상 종결한다.
+    fn end(&mut self) -> Vec<u8> {
+        self.finish()
+    }
+}
+
+/// 업스트림 오류 본문 → Anthropic 오류 형식 {"type":"error","error":{type,message}}.
+fn anthropic_error_body(status: u16, body: &[u8]) -> Vec<u8> {
+    let msg = serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|v| {
+            vstr(&v, "message")
+                .map(str::to_string)
+                .or_else(|| {
+                    v.get("error")
+                        .and_then(|e| e.as_str().map(str::to_string).or_else(|| vstr(e, "message").map(str::to_string)))
+                })
+                .or_else(|| v.get("detail").map(|d| d.to_string()))
+        })
+        .unwrap_or_else(|| std::str::from_utf8(body).map(str::trim).unwrap_or("").to_string());
+    let msg = if msg.is_empty() { format!("upstream returned HTTP {}", status) } else { msg };
+    // 긴 오류(pydantic detail 등)는 2000 글자에서 자른다
+    let msg: String = msg.chars().take(2000).collect();
+    let typ = match status {
+        401 => "authentication_error",
+        403 => "permission_error",
+        404 => "not_found_error",
+        413 => "request_too_large",
+        429 => "rate_limit_error",
+        400 | 422 => "invalid_request_error",
+        _ => "api_error",
+    };
+    json!({ "type": "error", "error": { "type": typ, "message": msg } })
+        .to_string()
+        .into_bytes()
+}
+
+/// 길이가 정해진 응답을 한 번에 쓴다(로컬 응답·변환이 끝난 본문·오류 변환용).
+fn write_plain(
+    w: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    ctype: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
+    w.write_all(
+        format!(
+            "HTTP/1.1 {} {}\r\ncontent-type: {}\r\ncontent-length: {}\r\n\r\n",
+            status,
+            reason,
+            ctype,
+            body.len()
+        )
+        .as_bytes(),
+    )?;
+    w.write_all(body)?;
+    w.flush()
+}
+
 fn forward_one(
     head: &RequestHead,
     body: &[u8],
@@ -1210,18 +1965,69 @@ fn forward_one(
 ) -> std::io::Result<()> {
     let started = std::time::Instant::now();
 
-    // 호환 경로: /openai/v1/... → 업스트림엔 /v1/... 로 보내고,
-    // 응답의 content 파트 배열을 표준 문자열로 재구성해 돌려준다.
+    // 호환 경로: /openai/v1/... · /claude/v1/... → 업스트림엔 /v1/... 로 보낸다.
+    // /openai 는 응답의 content 파트 배열을 표준 문자열로 재구성하고,
+    // /claude 는 Anthropic Messages API 를 Mistral chat/completions 로 왕역 번역한다.
     let compat = head.path.starts_with("/openai");
-    let up_path: &str = if compat {
+    let claude = head.path.starts_with("/claude");
+    let path_only = head.path.split('?').next().unwrap_or(head.path.as_str());
+    let mut up_path: &str = if compat {
         head.path.strip_prefix("/openai").unwrap_or("")
+    } else if claude {
+        head.path.strip_prefix("/claude").unwrap_or("")
     } else {
         head.path.as_str()
     };
 
+    // /claude: Messages 요청을 번역한다. count_tokens 은 업스트림 호출 없이 로컬 추정으로.
+    // 번역할 수 없는 본문은 업스트림 422 로 가기 전에 400 으로 돌려준다.
+    let claude_req: Option<ClaudeReq> = if claude && head.method == "POST" {
+        if path_only.ends_with("/messages/count_tokens") {
+            let out = anthropic_count_tokens(body);
+            write_plain(writer, 200, "OK", "application/json", &out)?;
+            eprintln!(
+                "proxy {} {} -> 200 bytes={} claude=1 count_tokens=1 {:?}ms",
+                head.method,
+                head.path,
+                out.len(),
+                started.elapsed().as_millis()
+            );
+            return Ok(());
+        }
+        if path_only.ends_with("/messages") && !body.is_empty() {
+            match anthropic_to_openai(body) {
+                Some(r) => Some(r),
+                None => {
+                    let out = anthropic_error_body(
+                        400,
+                        b"vibe-proxy could not parse the Anthropic Messages request body",
+                    );
+                    write_plain(writer, 400, "Bad Request", "application/json", &out)?;
+                    eprintln!(
+                        "proxy {} {} -> 400 bytes={} claude=1 parse_failed=1 {:?}ms",
+                        head.method,
+                        head.path,
+                        out.len(),
+                        started.elapsed().as_millis()
+                    );
+                    return Ok(());
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if claude_req.is_some() {
+        up_path = "/v1/chat/completions";
+    }
+
     // 주입: POST + chat/completions + 비어있지 않은 본문
-    // (/openai 호환 경로는 역주행 금지 필드 제거도 같이 한다)
-    let prepared_vec = if head.method == "POST"
+    // (/openai 호환 경로는 역주행 금지 필드 제거도 같이 한다;
+    //  /claude 번역본에는 이미 metadata.call_source 가 들어 있다)
+    let prepared_vec = if claude_req.is_none()
+        && head.method == "POST"
         && head.path.contains("chat/completions")
         && !body.is_empty()
     {
@@ -1233,8 +2039,11 @@ fn forward_one(
     } else {
         None
     };
-    let injected = prepared_vec.is_some();
-    let send_body: &[u8] = prepared_vec.as_deref().unwrap_or(body);
+    let injected = prepared_vec.is_some() || claude_req.is_some();
+    let send_body: &[u8] = claude_req
+        .as_ref()
+        .map(|r| r.upstream.as_slice())
+        .unwrap_or_else(|| prepared_vec.as_deref().unwrap_or(body));
 
     let mut upstream_stream = connect_upstream(upstream)?;
 
@@ -1247,13 +2056,24 @@ fn forward_one(
         if HOP_BY_HOP.contains(&lower.as_str()) {
             continue;
         }
+        // Anthropic 전용 헤더는 업스트림에 보내지 않는다(x-api-key 는 아래서 Bearer 로 바꾼다)
+        if claude && (lower.starts_with("anthropic-") || lower == "x-api-key") {
+            continue;
+        }
         req.extend_from_slice(format!("{}: {}\r\n", k, v).as_bytes());
     }
     // 클라이언트가 자기 키를 안 보냈을 때만 저장된 키를 넣어준다
-    let has_auth = head
+    let mut has_auth = head
         .headers
         .iter()
         .any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
+    // Anthropic SDK 방식의 x-api-key 를 Bearer 로 옮긴다
+    if claude && !has_auth {
+        if let Some(k) = header_get(&head.headers, "x-api-key") {
+            req.extend_from_slice(format!("Authorization: Bearer {}\r\n", k).as_bytes());
+            has_auth = true;
+        }
+    }
     let key_injected = if !has_auth {
         match load_key() {
             Some(k) => {
@@ -1316,6 +2136,28 @@ fn forward_one(
         .map(|v| v.to_ascii_lowercase().contains("chunked"))
         .unwrap_or(false);
 
+    let sse = header_get(&uheaders, "content-type")
+        .map(|v| v.to_ascii_lowercase().contains("text/event-stream"))
+        .unwrap_or(false);
+
+    // /claude 오류: Anthropic 오류 형식으로 바꿔 길이가 정해진 본문으로 돌려준다
+    if claude && status >= 400 {
+        let raw = read_body_full(&mut ureader, ucl, uchunked)?;
+        let out = anthropic_error_body(status, &raw);
+        write_plain(writer, status, reason, "application/json", &out)?;
+        eprintln!(
+            "proxy {} {} -> {} bytes={} injected={} key={} compat=0 claude=1 {:?}ms",
+            head.method,
+            head.path,
+            status,
+            out.len(),
+            injected as u8,
+            key_injected as u8,
+            started.elapsed().as_millis()
+        );
+        return Ok(());
+    }
+
     let mut out = format!("HTTP/1.1 {} {}\r\n", status, reason);
     for (k, v) in &uheaders {
         let lower = k.to_ascii_lowercase();
@@ -1329,11 +2171,17 @@ fn forward_one(
 
     let mut total: u64 = 0;
     let mut buf = vec![0u8; 16384];
-    let sse = header_get(&uheaders, "content-type")
-        .map(|v| v.to_ascii_lowercase().contains("text/event-stream"))
-        .unwrap_or(false);
     if compat {
-        total = compat_relay(&mut ureader, ucl, uchunked, sse, writer)?;
+        total = compat_relay(&mut ureader, ucl, uchunked, sse, writer, &mut OpenaiTransform)?;
+    } else if let Some(cr) = claude_req {
+        if cr.stream {
+            total = compat_relay(&mut ureader, ucl, uchunked, true, writer, &mut ClaudeStream::new(&cr))?;
+        } else {
+            let raw = read_body_full(&mut ureader, ucl, uchunked)?;
+            let out = openai_to_anthropic(&raw, &cr.model).unwrap_or(raw);
+            write_chunk(writer, &out)?;
+            total = out.len() as u64;
+        }
     } else if let Some(cl) = ucl {
         let mut left = cl;
         while left > 0 {
@@ -1388,7 +2236,7 @@ fn forward_one(
     writer.flush()?;
 
     eprintln!(
-        "proxy {} {} -> {} bytes={} injected={} key={} compat={} {:?}ms",
+        "proxy {} {} -> {} bytes={} injected={} key={} compat={} claude={} {:?}ms",
         head.method,
         head.path,
         status,
@@ -1396,13 +2244,485 @@ fn forward_one(
         injected as u8,
         key_injected as u8,
         compat as u8,
+        claude as u8,
         started.elapsed().as_millis()
     );
     Ok(())
 }
 
 fn write_chunk(w: &mut TcpStream, data: &[u8]) -> std::io::Result<()> {
+    // 빈 청크는 청크 본문의 끝("0\r\n\r\n")이므로 절대 쓰지 않는다
+    if data.is_empty() {
+        return Ok(());
+    }
     w.write_all(format!("{:x}\r\n", data.len()).as_bytes())?;
     w.write_all(data)?;
     w.write_all(b"\r\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn anthropic(body: &str) -> ClaudeReq {
+        anthropic_to_openai(body.as_bytes()).expect("translates")
+    }
+
+    fn upstream(body: &str) -> Value {
+        serde_json::from_slice(&anthropic(body).upstream).unwrap()
+    }
+
+    fn events(out: &[u8]) -> Vec<String> {
+        String::from_utf8(out.to_vec())
+            .unwrap()
+            .split("\n\n")
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn event_names(out: &[u8]) -> Vec<String> {
+        events(out)
+            .iter()
+            .filter_map(|e| e.lines().next().and_then(|l| l.strip_prefix("event: ")).map(str::to_string))
+            .collect()
+    }
+
+    fn data_of(out: &[u8]) -> Vec<Value> {
+        events(out)
+            .iter()
+            .filter_map(|e| e.lines().find(|l| l.starts_with("data: ")).map(|l| l[6..].to_string()))
+            .filter_map(|d| serde_json::from_str(&d).ok())
+            .collect()
+    }
+
+    fn sse(v: Value) -> Vec<u8> {
+        format!("data: {}\n\n", v).into_bytes()
+    }
+
+    fn chunk(delta: Value, finish: Option<&str>) -> Vec<u8> {
+        sse(json!({
+            "id": "abc", "object": "chat.completion.chunk", "created": 1, "model": "mistral-large-4-0",
+            "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }]
+        }))
+    }
+
+    /// 청크 인코딩을 풀어 본문 바이트만 돌려준다(끝 청크가 없으면 None).
+    fn dechunk(mut raw: &[u8]) -> Option<Vec<u8>> {
+        let mut body = Vec::new();
+        loop {
+            let nl = raw.windows(2).position(|w| w == b"\r\n")?;
+            let size = usize::from_str_radix(std::str::from_utf8(&raw[..nl]).ok()?, 16).ok()?;
+            raw = &raw[nl + 2..];
+            if size == 0 {
+                return Some(body);
+            }
+            body.extend_from_slice(&raw[..size]);
+            raw = &raw[size + 2..];
+        }
+    }
+
+    // ---- 요청 번역 ---------------------------------------------------------
+
+    #[test]
+    fn claude_request_basic_fields_and_model_mapping() {
+        let r = anthropic(r#"{"model":"claude-sonnet-4-5-20250929","max_tokens":1024,"system":"Be terse.",
+            "temperature":0.7,"top_k":5,"stop_sequences":["END","STOP"],"stream":true,
+            "thinking":{"type":"enabled","budget_tokens":2048},"metadata":{"user_id":"u1"},
+            "messages":[{"role":"user","content":"hi"}]}"#);
+        assert!(r.stream);
+        assert_eq!(r.model, "claude-sonnet-4-5-20250929");
+        let up = serde_json::from_slice::<Value>(&r.upstream).unwrap();
+        assert_eq!(up["model"], "mistral-large-4-0");
+        assert_eq!(up["max_tokens"], 1024);
+        assert_eq!(up["temperature"], 0.7);
+        assert_eq!(up["top_k"], 5);
+        assert_eq!(up["stop"], json!(["END", "STOP"]));
+        assert_eq!(up["stream"], true);
+        assert_eq!(up["stream_options"], json!({"include_usage": true}));
+        assert_eq!(up["metadata"], json!({"call_source": "vibe_code"}));
+        // 화이트리스트 밖(thinking·metadata.user_id)은 버린다
+        assert!(up.get("thinking").is_none());
+        assert!(up.get("stream_options").is_some());
+        assert_eq!(up["messages"], json!([
+            {"role": "system", "content": "Be terse."},
+            {"role": "user", "content": "hi"}
+        ]));
+    }
+
+    #[test]
+    fn claude_model_passthrough_and_fast_model() {
+        assert_eq!(claude_map_model("mistral-medium-latest"), "mistral-medium-latest");
+        assert_eq!(claude_map_model("claude-3-5-haiku-20241022"), DEFAULT_CLAUDE_FAST_MODEL);
+        assert_eq!(claude_map_model("claude-opus-4-1"), DEFAULT_CLAUDE_MODEL);
+        assert_eq!(upstream(r#"{"model":"claude-3-5-haiku-latest","max_tokens":1,"messages":[{"role":"user","content":"x"}]}"#)["model"], DEFAULT_CLAUDE_FAST_MODEL);
+    }
+
+    #[test]
+    fn claude_tool_round_trip() {
+        let up = upstream(r#"{"model":"claude-sonnet-4-5","max_tokens":10,
+            "tools":[{"name":"get_weather","description":"w","input_schema":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]},"cache_control":{"type":"ephemeral"}},{"name":"no_schema"}],
+            "tool_choice":{"type":"any"},
+            "messages":[
+              {"role":"user","content":[{"type":"text","text":"weather in Paris?"}]},
+              {"role":"assistant","content":[{"type":"thinking","thinking":"...","signature":"sig"},{"type":"text","text":"Let me check."},{"type":"tool_use","id":"toolu_01A","name":"get_weather","input":{"city":"Paris"}}]},
+              {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01A","content":[{"type":"text","text":"18C"}]},{"type":"text","text":"<system-reminder>x</system-reminder>","cache_control":{"type":"ephemeral"}}]}
+            ]}"#);
+        assert_eq!(up["tool_choice"], "required");
+        assert_eq!(up["tools"], json!([
+            {"type":"function","function":{"name":"get_weather","description":"w","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}},
+            {"type":"function","function":{"name":"no_schema","description":"","parameters":{"type":"object","properties":{}}}}
+        ]));
+        assert_eq!(up["messages"], json!([
+            {"role":"user","content":"weather in Paris?"},
+            {"role":"assistant","content":"Let me check.","tool_calls":[{"id":"toolu_01A","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]},
+            {"role":"tool","tool_call_id":"toolu_01A","content":"18C"},
+            {"role":"user","content":"<system-reminder>x</system-reminder>"}
+        ]));
+    }
+
+    #[test]
+    fn claude_tool_choice_variants_and_images() {
+        let up = |tc: &str| upstream(&format!(r#"{{"model":"claude-sonnet-4-5","max_tokens":1,"tools":[{{"name":"a"}}],"tool_choice":{},"messages":[{{"role":"user","content":"x"}}]}}"#, tc))["tool_choice"].clone();
+        assert_eq!(up(r#"{"type":"auto"}"#), "auto");
+        assert_eq!(up(r#"{"type":"none"}"#), "none");
+        assert_eq!(up(r#"{"type":"tool","name":"a"}"#), json!({"type":"function","function":{"name":"a"}}));
+        assert_eq!(up(r#"{"type":"tool"}"#), json!({"type":"function","function":{"name":""}}));
+
+        let up = upstream(r#"{"model":"claude-sonnet-4-5","max_tokens":1,"messages":[{"role":"user","content":[
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}},
+            {"type":"text","text":"what is this?"},
+            {"type":"image","source":{"type":"url","url":"https://x/y.png"}},
+            {"type":"document","source":{"type":"base64","data":"zz"}}
+        ]}]}"#);
+        assert_eq!(up["messages"][0]["content"], json!([
+            {"type":"image_url","image_url":"data:image/png;base64,AAAA"},
+            {"type":"text","text":"what is this?"},
+            {"type":"image_url","image_url":"https://x/y.png"}
+        ]));
+    }
+
+    #[test]
+    fn claude_request_rejects_non_anthropic_bodies() {
+        assert!(anthropic_to_openai(b"not json").is_none());
+        assert!(anthropic_to_openai(b"[1,2]").is_none());
+        assert!(anthropic_to_openai(br#"{"model":"x"}"#).is_none()); // messages 없음
+    }
+
+    #[test]
+    fn claude_count_tokens_is_local_and_monotonic() {
+        let small = anthropic_count_tokens(br#"{"model":"claude","messages":[{"role":"user","content":"hi"}]}"#);
+        let big = anthropic_count_tokens(br#"{"model":"claude","system":"s","tools":[{"name":"t"}],"messages":[{"role":"user","content":"hello world, this is longer"}]}"#);
+        let s: Value = serde_json::from_slice(&small).unwrap();
+        let b: Value = serde_json::from_slice(&big).unwrap();
+        assert!(s["input_tokens"].as_u64().unwrap() > 0);
+        assert!(b["input_tokens"].as_u64().unwrap() > s["input_tokens"].as_u64().unwrap());
+        assert_eq!(anthropic_count_tokens(b"garbage"), br#"{"input_tokens":0}"#);
+        // 한글은 글자당 1 로 센다 — 4 글자당 1 보다 크다
+        assert!(estimate_tokens("가나다라") > (4 + 3) / 4);
+    }
+
+    // ---- 응답 번역 ---------------------------------------------------------
+
+    #[test]
+    fn claude_non_stream_text_and_thinking() {
+        let out = openai_to_anthropic(
+            br#"{"id":"dbc4","model":"mistral-large-4-0","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","tool_calls":null,
+                "content":[{"type":"thinking","thinking":[{"type":"text","text":"I should "},{"type":"text","text":"greet."}],"closed":true},{"type":"text","text":"Hi "},{"type":"text","text":"there!"}]}}],
+                "usage":{"prompt_tokens":22,"completion_tokens":9}}"#,
+            "claude-sonnet-4-5",
+        )
+        .unwrap();
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["id"], "msg_dbc4");
+        assert_eq!(v["type"], "message");
+        assert_eq!(v["role"], "assistant");
+        assert_eq!(v["model"], "claude-sonnet-4-5");
+        assert_eq!(v["stop_reason"], "end_turn");
+        assert!(v["stop_sequence"].is_null());
+        assert_eq!(v["content"], json!([
+            {"type":"thinking","thinking":"I should greet.","signature":DUMMY_SIGNATURE},
+            {"type":"text","text":"Hi there!"}
+        ]));
+        assert_eq!(v["usage"], json!({"input_tokens":22,"output_tokens":9,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}));
+    }
+
+    #[test]
+    fn claude_non_stream_tool_use() {
+        let out = openai_to_anthropic(
+            br#"{"id":"db3d","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":[
+                {"id":"H1BcMfSFN","type":"function","function":{"name":"get_weather","arguments":"{\"city\": \"Paris\"}"},"index":0},
+                {"id":"Z","type":"function","function":{"name":"bad","arguments":"not json"},"index":1}]}}],
+                "usage":{"prompt_tokens":86,"completion_tokens":12}}"#,
+            "claude",
+        )
+        .unwrap();
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["stop_reason"], "tool_use");
+        assert_eq!(v["content"], json!([
+            {"type":"tool_use","id":"H1BcMfSFN","name":"get_weather","input":{"city":"Paris"}},
+            {"type":"tool_use","id":"Z","name":"bad","input":{}}
+        ]));
+        assert_eq!(v["usage"]["input_tokens"], 86);
+    }
+
+    #[test]
+    fn claude_non_stream_stop_reasons_and_string_content() {
+        let mk = |fr: &str| {
+            openai_to_anthropic(
+                format!(r#"{{"id":"x","choices":[{{"index":0,"finish_reason":{},"message":{{"role":"assistant","content":"ok"}}}}]}}"#, fr).as_bytes(),
+                "m",
+            )
+            .unwrap()
+        };
+        let parse = |b: Vec<u8>| serde_json::from_slice::<Value>(&b).unwrap();
+        assert_eq!(parse(mk("\"stop\""))["stop_reason"], "end_turn");
+        assert_eq!(parse(mk("\"length\""))["stop_reason"], "max_tokens");
+        assert_eq!(parse(mk("\"content_filter\""))["stop_reason"], "refusal");
+        assert_eq!(parse(mk("null"))["stop_reason"], "end_turn");
+        assert_eq!(parse(mk("\"tool_calls\""))["stop_reason"], "end_turn"); // tool_use 블록이 없으면
+        assert_eq!(parse(mk("\"stop\""))["content"], json!([{"type":"text","text":"ok"}]));
+        assert!(openai_to_anthropic(b"garbage", "m").is_none());
+    }
+
+    // ---- 스트리밍 ---------------------------------------------------------
+
+    fn stream_req() -> ClaudeReq {
+        anthropic(r#"{"model":"claude-sonnet-4-5","max_tokens":50,"stream":true,"messages":[{"role":"user","content":"Say hi in 3 words."}]}"#)
+    }
+
+    /// 릴레이와 똑같이 한 줄씩(빈 줄 포함) 먹인다.
+    fn run(st: &mut ClaudeStream, lines: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for l in lines {
+            for line in l.split_inclusive(|&b| b == b'\n') {
+                out.extend(st.line(line));
+            }
+        }
+        out.extend(st.end());
+        out
+    }
+
+    /// 실제 릴레이 경로: 청크 인코딩된 응답을 클라이언트 소켷에서 풀어 본다.
+    /// 빈 청크가 한 번이라도 쓰이면 본문이 거기서 끊긴다 — 회귀 방지.
+    #[test]
+    fn claude_relay_writes_a_complete_chunked_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let cr = anthropic(r#"{"model":"claude-sonnet-4-5","max_tokens":50,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#);
+        let mut raw = Vec::new();
+        raw.extend(chunk(json!({"role":"assistant","content":""}), None));
+        raw.extend(chunk(json!({"content":[{"type":"thinking","thinking":[{"type":"text","text":"think"}]}]}), None));
+        raw.extend(chunk(json!({"tool_calls":[{"index":0,"id":"A","type":"function","function":{"name":"a","arguments":"{}"}}]}), Some("tool_calls")));
+        raw.extend(b"data: [DONE]\n\n");
+        let raw_len = raw.len();
+        let mut reader = Cursor::new(raw);
+        let mut writer = server.try_clone().unwrap();
+        drop(server);
+        // forward_one 과 같은 순서: 릴레이 → 끝 청크
+        let total = std::thread::spawn(move || {
+            let n = compat_relay(&mut reader, None, false, true, &mut writer, &mut ClaudeStream::new(&cr)).unwrap();
+            writer.write_all(b"0\r\n\r\n").unwrap();
+            writer.flush().unwrap();
+            n
+        })
+        .join()
+        .unwrap();
+        let mut got = Vec::new();
+        client.read_to_end(&mut got).unwrap();
+        let body = dechunk(&got).expect("complete chunked body");
+        assert_eq!(total as usize, raw_len);
+        assert_eq!(
+            event_names(&body),
+            [
+                "message_start",
+                "content_block_start", "content_block_delta", "content_block_delta", "content_block_stop",
+                "content_block_start", "content_block_delta", "content_block_stop",
+                "message_delta", "message_stop"
+            ]
+        );
+        let d = data_of(&body);
+        assert_eq!(d[2]["delta"], json!({"type":"thinking_delta","thinking":"think"}));
+        assert_eq!(d[5]["content_block"], json!({"type":"tool_use","id":"A","name":"a","input":{}}));
+        assert_eq!(d[6]["delta"], json!({"type":"input_json_delta","partial_json":"{}"}));
+        assert_eq!(d[8]["delta"]["stop_reason"], "tool_use");
+    }
+
+    #[test]
+    fn write_chunk_never_emits_a_terminator_for_empty_data() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        write_chunk(&mut server, b"").unwrap();
+        write_chunk(&mut server, b"x").unwrap();
+        drop(server);
+        let mut got = Vec::new();
+        client.read_to_end(&mut got).unwrap();
+        assert_eq!(got, b"1\r\nx\r\n");
+    }
+
+    #[test]
+    fn claude_stream_plain_text() {
+        let mut st = ClaudeStream::new(&stream_req());
+        let out = run(
+            &mut st,
+            &[
+                chunk(json!({"role":"assistant","content":""}), None),
+                chunk(json!({"content":"Hi"}), None),
+                chunk(json!({"content":" there"}), None),
+                chunk(json!({"content":"!"}), Some("stop")),
+                b"data: [DONE]\n".to_vec(),
+                b"data: [DONE]\n".to_vec(), // 끝이 두 번 불려도 안전
+            ],
+        );
+        assert_eq!(
+            event_names(&out),
+            ["message_start", "content_block_start", "content_block_delta", "content_block_delta", "content_block_delta", "content_block_stop", "message_delta", "message_stop"]
+        );
+        let d = data_of(&out);
+        assert_eq!(d[0]["message"]["model"], "claude-sonnet-4-5");
+        assert!(d[0]["message"]["usage"]["input_tokens"].as_u64().unwrap() > 0);
+        assert_eq!(d[1]["content_block"], json!({"type":"text","text":""}));
+        assert_eq!(d[2]["delta"], json!({"type":"text_delta","text":"Hi"}));
+        assert_eq!(d[6]["delta"]["stop_reason"], "end_turn");
+        assert!(d[6]["usage"]["output_tokens"].as_u64().unwrap() >= 1);
+        assert_eq!(d[7], json!({"type":"message_stop"}));
+        // 이벤트 형식: event: 줄 + data: 줄 + 빈 줄
+        assert!(events(&out)[0].starts_with("event: message_start\ndata: {"));
+    }
+
+    #[test]
+    fn claude_stream_usage_replaces_estimate() {
+        let mut st = ClaudeStream::new(&stream_req());
+        let last = sse(json!({"id":"abc","choices":[{"index":0,"delta":{"content":"!"},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":22,"total_tokens":26,"completion_tokens":4}}));
+        let out = run(&mut st, &[chunk(json!({"content":"Hi"}), None), last, b"data: [DONE]\n".to_vec()]);
+        let d = data_of(&out);
+        let md = d.iter().find(|e| e["type"] == "message_delta").unwrap();
+        assert_eq!(md["usage"]["input_tokens"], 22);
+        assert_eq!(md["usage"]["output_tokens"], 4);
+    }
+
+    #[test]
+    fn claude_stream_thinking_then_tool_call() {
+        let mut st = ClaudeStream::new(&stream_req());
+        let out = run(
+            &mut st,
+            &[
+                chunk(json!({"role":"assistant","content":""}), None),
+                chunk(json!({"content":[{"type":"thinking","thinking":[{"type":"text","text":"The user is asking"}],"closed":true}]}), None),
+                chunk(json!({"content":[{"type":"thinking","thinking":[{"type":"text","text":" for the weather."}]}]}), None),
+                chunk(json!({"content":[{"type":"text","text":"Checking."}]}), None),
+                chunk(json!({"tool_calls":[{"id":"vbqzhNaEM","type":"function","function":{"name":"get_weather","arguments":"{\"city\": \"Paris\"}"},"index":0}]}), Some("tool_calls")),
+                b"data: [DONE]\n".to_vec(),
+            ],
+        );
+        let d = data_of(&out);
+        assert_eq!(event_names(&out), [
+            "message_start",
+            "content_block_start", "content_block_delta", "content_block_delta", "content_block_delta", "content_block_stop", // thinking
+            "content_block_start", "content_block_delta", "content_block_stop",                                                   // text
+            "content_block_start", "content_block_delta", "content_block_stop",                                                   // tool_use
+            "message_delta", "message_stop",
+        ]);
+        assert_eq!(d[1]["index"], 0);
+        assert_eq!(d[1]["content_block"], json!({"type":"thinking","thinking":""}));
+        assert_eq!(d[2]["delta"], json!({"type":"thinking_delta","thinking":"The user is asking"}));
+        assert_eq!(d[4]["delta"]["type"], "signature_delta");
+        assert_eq!(d[6]["index"], 1);
+        assert_eq!(d[7]["delta"], json!({"type":"text_delta","text":"Checking."}));
+        assert_eq!(d[9]["index"], 2);
+        assert_eq!(d[9]["content_block"], json!({"type":"tool_use","id":"vbqzhNaEM","name":"get_weather","input":{}}));
+        assert_eq!(d[10]["delta"], json!({"type":"input_json_delta","partial_json":"{\"city\": \"Paris\"}"}));
+        assert_eq!(d[12]["delta"]["stop_reason"], "tool_use");
+        assert_eq!(d.len(), 14);
+    }
+
+    #[test]
+    fn claude_stream_incremental_tool_call_and_two_tools() {
+        let mut st = ClaudeStream::new(&stream_req());
+        let out = run(
+            &mut st,
+            &[
+                chunk(json!({"tool_calls":[{"index":0,"id":"A","type":"function","function":{"name":"a","arguments":""}}]}), None),
+                chunk(json!({"tool_calls":[{"index":0,"function":{"arguments":"{\"x\":"}}]}), None),
+                chunk(json!({"tool_calls":[{"index":0,"function":{"arguments":"1}"}}]}), None),
+                chunk(json!({"tool_calls":[{"index":1,"id":"B","type":"function","function":{"name":"b","arguments":"{}"}}]}), Some("tool_calls")),
+                b"data: [DONE]\n".to_vec(),
+            ],
+        );
+        let d = data_of(&out);
+        let starts: Vec<&Value> = d.iter().filter(|e| e["type"] == "content_block_start").collect();
+        assert_eq!(starts.len(), 2);
+        assert_eq!(starts[0]["content_block"]["name"], "a");
+        assert_eq!(starts[1]["content_block"]["name"], "b");
+        let json_deltas: Vec<&Value> = d.iter().filter(|e| e["delta"]["type"] == "input_json_delta").collect();
+        assert_eq!(json_deltas.iter().map(|e| e["delta"]["partial_json"].as_str().unwrap()).collect::<String>(), "{\"x\":1}{}");
+        let md = d.iter().find(|e| e["type"] == "message_delta").unwrap();
+        assert_eq!(md["delta"]["stop_reason"], "tool_use");
+    }
+
+    #[test]
+    fn claude_stream_finishes_without_done_and_ignores_noise() {
+        let mut st = ClaudeStream::new(&stream_req());
+        let mut out = Vec::new();
+        out.extend(st.line(b": keep-alive\n"));
+        out.extend(st.line(b"event: ping\n"));
+        out.extend(st.line(b"\n"));
+        out.extend(st.line(b"data: not json\n"));
+        out.extend(st.line(&chunk(json!({"content":"ok"}), Some("length"))));
+        out.extend(st.end());
+        assert_eq!(event_names(&out), ["message_start", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop"]);
+        assert_eq!(data_of(&out)[4]["delta"]["stop_reason"], "max_tokens");
+        assert!(st.end().is_empty());
+    }
+
+    #[test]
+    fn claude_stream_mid_stream_error() {
+        let mut st = ClaudeStream::new(&stream_req());
+        let out = run(&mut st, &[chunk(json!({"content":"partial"}), None), sse(json!({"error":{"message":"boom","type":"api_error"}})), b"data: [DONE]\n".to_vec()]);
+        let names = event_names(&out);
+        assert_eq!(names.last().unwrap(), "error");
+        assert!(names.contains(&"content_block_stop".to_string()));
+        assert!(!names.contains(&"message_stop".to_string()));
+    }
+
+    #[test]
+    fn claude_openai_route_is_unchanged() {
+        // /openai 변환기는 여전히 파트 배열을 문자열로 평탄화한다
+        let mut t = OpenaiTransform;
+        let out = t.line(b"data: {\"choices\":[{\"delta\":{\"content\":[{\"type\":\"text\",\"text\":\"Hi\"}]}}]}\n");
+        assert_eq!(String::from_utf8(out).unwrap(), "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n");
+        assert!(t.end().is_empty());
+    }
+
+    // ---- 오류 ---------------------------------------------------------------
+
+    #[test]
+    fn claude_error_body_mapping() {
+        let parse = |b: Vec<u8>| serde_json::from_slice::<Value>(&b).unwrap();
+        let e = parse(anthropic_error_body(401, br#"{"message":"Unauthorized","type":"unauthorized"}"#));
+        assert_eq!(e, json!({"type":"error","error":{"type":"authentication_error","message":"Unauthorized"}}));
+        let e = parse(anthropic_error_body(422, br#"{"detail":[{"type":"extra_forbidden","loc":["body","x"]}]}"#));
+        assert_eq!(e["error"]["type"], "invalid_request_error");
+        assert!(e["error"]["message"].as_str().unwrap().contains("extra_forbidden"));
+        let e = parse(anthropic_error_body(429, br#"{"error":"rate limited"}"#));
+        assert_eq!(e["error"]["type"], "rate_limit_error");
+        assert_eq!(e["error"]["message"], "rate limited");
+        let e = parse(anthropic_error_body(500, b"<html>oops</html>"));
+        assert_eq!(e["error"]["type"], "api_error");
+        assert_eq!(e["error"]["message"], "<html>oops</html>");
+        let e = parse(anthropic_error_body(404, b""));
+        assert_eq!(e["error"]["type"], "not_found_error");
+        assert_eq!(e["error"]["message"], "upstream returned HTTP 404");
+        let e = parse(anthropic_error_body(403, b"\xff\xfe"));
+        assert_eq!(e["error"]["type"], "permission_error");
+        assert_eq!(e["error"]["message"], "upstream returned HTTP 403");
+        // 긴 메시지는 글자 경계에서 잘린다(한글 3바이트)
+        let long = "가".repeat(3000);
+        let e = parse(anthropic_error_body(400, format!("{{\"message\":\"{}\"}}", long).as_bytes()));
+        assert_eq!(e["error"]["message"].as_str().unwrap().chars().count(), 2000);
+    }
 }
