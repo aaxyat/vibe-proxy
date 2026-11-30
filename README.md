@@ -94,6 +94,7 @@ claude
 | `vibe-proxy on` / `off` | start / stop the service |
 | `vibe-proxy state` | full state: version, service, memory, listener, key, paths, last log lines |
 | `vibe-proxy login` | store your Vibe API key (`~/.config/vibe-proxy/key`, mode 600) |
+| `vibe-proxy provider` | **set up your agents**: detects Claude Code, Codex, OpenCode, pi, Goose, Hermes, OpenClaw and DSH on this machine, lets you arrow-pick one and a Mistral model, and writes that agent's config for you (backs up what it changes). `provider list` prints the table without the menu |
 | `vibe-proxy uninstall` | remove the service (keeps your key and the binary) |
 | `vibe-proxy purge` | remove everything: service, key, config dir and the binary itself |
 | `vibe-proxy run` | run in the foreground (what systemd runs; also the default action) |
@@ -126,7 +127,7 @@ Prefix the path with `/openai` and the proxy flattens responses back to the stan
 base_url = "http://127.0.0.1:8788/openai/v1"   # instead of …/v1
 ```
 
-It also strips fields Mistral forbids from echoing back (`model_id`, `reasoning_content` in request `messages` — Mistral answers `422 extra_forbidden` to its own round-tripped fields, which is exactly what a verbatim client like Grok CLI sends on turn 2+).
+It also strips fields Mistral forbids from echoing back (`model_id`, `reasoning_content` in request `messages` — Mistral answers `422 extra_forbidden` to its own round-tripped fields, which is exactly what a verbatim client like Grok CLI sends on turn 2+), and the OpenAI-only top-level fields strict clients send by default (`store`, `user`, `seed`, `web_search_options`, `safety_identifier`; `max_completion_tokens` is renamed to `max_tokens`).
 
 Everything else is identical (key injection, `vibe_code` billing, byte-for-byte paths). The plain `/v1` route is untouched — clients that understand Mistral's native format keep getting it.
 
@@ -159,6 +160,33 @@ base_url = "http://127.0.0.1:8788/claude"   # → …/claude/v1/messages
 Model names: `claude-*` is mapped to a Mistral model — `mistral-large-4-0` by default, `mistral-medium-latest` for `claude-*haiku*` (Claude Code's background tasks). Override in the service environment with `VIBE_PROXY_CLAUDE_MODEL` / `VIBE_PROXY_CLAUDE_FAST_MODEL`, or name a Mistral model directly (`ANTHROPIC_MODEL=mistral-medium-latest`) — anything not starting with `claude` passes through untouched.
 
 `POST …/v1/messages/count_tokens` (Claude Code calls it to decide when to compact) is answered locally with an estimate — no upstream call. In streaming, `message_start` carries that estimate and `message_delta` the exact counts from Mistral's `usage`. Other paths under `/claude` (e.g. `/claude/v1/models`) pass through like `/openai`.
+
+### `/codex` compat route (v0.1.9+)
+
+Codex CLI only speaks the OpenAI **Responses API** (`wire_api = "responses"` since 0.17x), and Mistral serves one natively at `/v1/responses` — so the proxy mostly passes through. Prefix the path with `/codex` and it: merges `metadata.call_source = "vibe_code"` (Mistral accepts it on `/responses`), drops built-in tools Codex sends that Mistral rejects with `400 code 3051` (`web_search`, `namespace`, … — only client-executed `function` tools survive), and drops `reasoning.effort` (Codex's `xhigh`/`minimal` values are refused per model; the summary setting is kept, the effort is left to the model). No `env_key` needed: without one Codex sends no Authorization header and the proxy attaches the stored key.
+
+### `vibe-proxy provider` — set up your agents (v0.1.9+)
+
+```bash
+vibe-proxy provider            # menu (needs a terminal)
+vibe-proxy provider list       # what's installed, what's configured, the models
+vibe-proxy provider pi mistral-medium-latest   # no menu, just set it
+```
+
+The menu lists the agents it found on the machine (directory **or** binary on `PATH`): **Claude Code, Codex CLI, OpenCode, pi, Goose, Hermes Agent, OpenClaw, DeepSeek Harness (DSH)**. ↑/↓ + Enter picks one, the next screen lists the chat models from Mistral (embeddings/audio filtered out, type to filter), Enter writes the config and returns to the list showing `→ model`.
+
+| Agent | File(s) written | What it sets |
+|---|---|---|
+| Claude Code | `~/.claude/settings.json` | `model`, `env.ANTHROPIC_BASE_URL` = `…/claude`, `ANTHROPIC_API_KEY` + `ANTHROPIC_AUTH_TOKEN` (both, so a leftover z.ai token never wins), `ANTHROPIC_MODEL` |
+| Codex CLI | `~/.codex/config.toml` | `model`, `model_provider = "vibe-proxy"`, `[model_providers.vibe-proxy]` with `base_url = …/codex/v1`, `wire_api = "responses"` |
+| OpenCode | `~/.config/opencode/opencode.json` (JSONC kept byte-for-byte around the edit) | `provider.vibe-proxy` (`@ai-sdk/openai-compatible`, `…/openai/v1`), top-level `model = "vibe-proxy/<id>"` |
+| pi | `~/.pi/agent/models.json`, `settings.json` | provider `vibe-proxy` (`api: openai-completions`), `defaultProvider`/`defaultModel` |
+| Goose | `~/.config/goose/config.yaml` | `GOOSE_PROVIDER: openai`, `GOOSE_MODEL`, `openai.OPENAI_HOST` (host-only, Goose appends `/v1/chat/completions`), `OPENAI_API_KEY` |
+| Hermes | `~/.hermes/config.yaml` | `model.default`, `provider: custom`, `base_url`, `api_key` |
+| OpenClaw | `~/.openclaw/openclaw.json` | `models.providers.vibe-proxy`, `agents.defaults.model.primary`, added to the `models` allowlist |
+| DSH | `~/.dsh/profiles/*/cordis.patch.yml` (every profile with an `llm-pi-ai` entry) | `providers.vibe-proxy` block, `agent-default-model` → `provider/model` |
+
+Rules: the stored Vibe key is embedded where the agent refuses to run without one (Claude Code, pi, Goose, Hermes) and omitted where the proxy injects it anyway (Codex, DSH; OpenCode/OpenClaw get it only if one is stored). Existing files are edited in place — JSON via serde, TOML/YAML/DSH line-by-line, OpenCode's JSONC with a comment- and trailing-comma-aware scanner — so everything you had (other providers, projects, MCP servers, permissions) stays. A changed file is first copied to `<file>.bak-vibe-proxy-<UTC timestamp>`; re-running with the same model changes nothing and creates no new backup. Configs point at `http://127.0.0.1:8788` (or the `--host/--port` of your install).
 
 ## Does it work?
 
@@ -208,6 +236,10 @@ vibe-proxy login
 #    - Claude Code 는 ANTHROPIC_BASE_URL 을 http://127.0.0.1:8788/claude 로 —
 #      Anthropic Messages API 를 Mistral chat/completions 로 왕복 번역해 준다
 #      (claude-* 모델명은 mistral-large-4-0, haiku 계열은 mistral-medium-latest 로)
+# 4) 에이전트 설정은 메뉴 하나로: vibe-proxy provider
+#    - Claude Code·Codex·OpenCode·pi·Goose·Hermes·OpenClaw·DSH 를 자동 감지,
+#      화살표로 에이전트 → 모델을 고르면 해당 에이전트 설정 파일에 바로 적용
+#      (기존 파일은 .bak-vibe-proxy-<시각> 으로 남김)
 ```
 
 `vibe-proxy on`·`off` 로 켜고 끄고, `state` 로 확인. 업데이트는 설치 스크립트 재실행 또는 `vibe-proxy update`. 로그: `journalctl --user -u vibe-proxy -f`

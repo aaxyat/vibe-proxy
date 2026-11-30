@@ -18,6 +18,13 @@
 //! message_stop)으로 되돌린다. Mistral 의 thinking 파트는 thinking 블록으로,
 //! 오류는 {"type":"error",…} 로. count_tokens 는 로컬 추정으로 응답한다.
 //!
+//! /codex 접두 경로는 Codex CLI 의 Responses API 요청을 Mistral 의 /v1/responses 로
+//! 넘긴다(Mistral 이 Responses 를 자체 지원하므로 번역 없음) — Mistral 이 거부하는
+//! 내장 툴(web_search·namespace)과 reasoning.effort 만 빼고 metadata 는 주입한다.
+//!
+//! vibe-proxy provider: 설치된 에이전트(Claude Code·Codex·OpenCode·pi·Goose·Hermes·
+//! OpenClaw·DSH)를 감지하고 화살표 메뉴로 모델을 골라 각 에이전트 설정에 적용한다.
+//!
 //! 설계(메모리 최적화): std 동기 소켓 + rustls + serde_json. 비동기 런타임 없음.
 //! 스레드-per-접속(스택 256KB), 업스트림은 요청마다 새 연결, 응답은 청크 스트리밍.
 //! idle systemd 메모리 ≈ 0.4MB.
@@ -30,12 +37,15 @@
 //!   vibe-proxy on / off / state            서비스 켜기·끄기·종합 상태
 //!   vibe-proxy login [--key KEY]           Vibe API 키 저장(클라이언트가 키를
 //!                                          안 보낼 때 프록시가 대신 넣음)
+//!   vibe-proxy provider [list|<agent> <model>]
+//!                                          설치된 에이전트 감지 + 화살표 메뉴로
+//!                                          모델을 골라 에이전트 설정에 적용
 //!   vibe-proxy uninstall / purge           uninstall=서비스만, purge=전부(키·설정·바이너리)
 //!   vibe-proxy help / version
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -130,6 +140,7 @@ fn main() {
         Some("off") => cmd_off(),
         Some("state") | Some("status") => cmd_state(),
         Some("login") => cmd_login(&args[1..]),
+        Some("provider") => cmd_provider(&args[1..]),
         Some("help") | Some("-h") | Some("--help") => {
             print_usage();
         }
@@ -155,6 +166,8 @@ fn print_usage() {
   vibe-proxy on         start the service
   vibe-proxy off        stop the service
   vibe-proxy login      store your Mistral Vibe API key
+  vibe-proxy provider   pick an installed agent (Claude Code, Codex, OpenCode, pi, …)
+                        and a Mistral model; writes the agent's config for you
   vibe-proxy uninstall  remove the service (keeps your key)
   vibe-proxy purge      remove everything: service, key, config, binary
 
@@ -163,6 +176,7 @@ options  --host / --port   install and run only (default 127.0.0.1:8788)
 routes   /v1      Mistral native, byte-for-byte
          /openai  …/openai/v1  responses flattened to OpenAI shape (grok CLI 등)
          /claude  …/claude     Anthropic Messages API translated (Claude Code 등)
+         /codex   …/codex/v1   Responses API passthrough for Codex CLI (tools filtered)
 env      PORT · VIBE_PROXY_HOST · VIBE_PROXY_UPSTREAM · VIBE_PROXY_KEY_FILE
          VIBE_PROXY_CLAUDE_MODEL · VIBE_PROXY_CLAUDE_FAST_MODEL",
         VERSION
@@ -488,13 +502,22 @@ fn resolve_location(base: &str, loc: &str) -> String {
 
 /// 최소한의 HTTPS GET(리다이렉트 추적). 프로세스 외부 프로그램 없이 코어의 rustls 스택 재사용.
 fn http_get(url: &str) -> std::io::Result<(u16, Vec<u8>)> {
+    http_get_auth(url, None)
+}
+
+/// bearer 가 있으면 Authorization 헤더를 붙인다(모델 목록을 업스트림에서 직접 받을 때).
+fn http_get_auth(url: &str, bearer: Option<&str>) -> std::io::Result<(u16, Vec<u8>)> {
     let mut current = url.to_string();
     for _ in 0..6 {
         let (origin, host, path) = split_url(&current)?;
         let mut stream: Box<dyn ReadWrite> = connect_upstream(&origin)?;
+        let auth = match bearer {
+            Some(k) => format!("Authorization: Bearer {}\r\n", k),
+            None => String::new(),
+        };
         let req = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: vibe-proxy/{}\r\nAccept: application/octet-stream, application/vnd.github+json, application/json\r\nConnection: close\r\n\r\n",
-            path, host, VERSION
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: vibe-proxy/{}\r\nAccept: application/octet-stream, application/vnd.github+json, application/json\r\n{}Connection: close\r\n\r\n",
+            path, host, VERSION, auth
         );
         stream.write_all(req.as_bytes())?;
         stream.flush()?;
@@ -742,6 +765,1373 @@ fn hide_stdin_echo() {
 
 fn restore_stdin_echo() {
     let _ = std::process::Command::new("stty").arg("echo").status();
+}
+
+// ---------------------------------------------------------------------------
+// provider — 설치된 에이전트를 감지해 vibe-proxy 를 쓰도록 설정한다
+//   vibe-proxy provider                   TUI: 에이전트 → 모델 선택
+//   vibe-proxy provider list              비대화형: 감지 결과·수동 설정법
+//   vibe-proxy provider <agent> <model>   바로 적용 (스크립트·테스트용)
+// 설정 파일은 고치기 전에 <파일>.bak-vibe-proxy-<날짜> 로 남기고, 형식이 다른
+// 파일(JSONC·TOML·YAML)은 줄 단위로 최소한만 바꿔 사용자의 서식을 지킨다.
+// ---------------------------------------------------------------------------
+
+/// 지원 에이전트: (id, 표시 이름, base URL 뒤에 붙는 경로). 순서가 메뉴 순서다.
+const AGENTS: &[(&str, &str, &str)] = &[
+    ("claude", "Claude Code", "/claude"), // Anthropic Messages API 번역 라우트
+    ("codex", "Codex CLI", "/codex/v1"),  // OpenAI Responses API (Mistral 내장)
+    ("opencode", "OpenCode", "/openai/v1"),
+    ("pi", "pi", "/openai/v1"),
+    ("goose", "Goose", "/openai"), // goose 가 /v1/chat/completions 를 붙인다
+    ("hermes", "Hermes Agent", "/openai/v1"),
+    ("openclaw", "OpenClaw", "/openai/v1"),
+    ("dsh", "DeepSeek Harness", "/openai/v1"),
+];
+
+fn agent_base(id: &str, base: &str) -> String {
+    let suffix = AGENTS.iter().find(|a| a.0 == id).map(|a| a.2).unwrap_or("");
+    format!("{}{}", base.trim_end_matches('/'), suffix)
+}
+
+fn agent_name<'a>(id: &'a str) -> &'a str {
+    AGENTS.iter().find(|a| a.0 == id).map(|a| a.1).unwrap_or(id)
+}
+
+fn xdg_config(home: &Path) -> PathBuf {
+    std::env::var("XDG_CONFIG_HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"))
+}
+
+/// 에이전트의 설정 디렉터리 — 있으면 설치된 것으로 본다.
+fn agent_dir(home: &Path, id: &str) -> PathBuf {
+    match id {
+        "claude" => home.join(".claude"),
+        "codex" => home.join(".codex"),
+        "opencode" => xdg_config(home).join("opencode"),
+        "pi" => home.join(".pi").join("agent"),
+        "goose" => xdg_config(home).join("goose"),
+        "hermes" => home.join(".hermes"),
+        "openclaw" => home.join(".openclaw"),
+        "dsh" => home.join(".dsh"),
+        _ => home.join(".none"),
+    }
+}
+
+fn on_path(bin: &str) -> bool {
+    std::env::var("PATH")
+        .map(|p| p.split(':').any(|d| !d.is_empty() && Path::new(d).join(bin).is_file()))
+        .unwrap_or(false)
+}
+
+fn agent_installed(home: &Path, id: &str) -> bool {
+    agent_dir(home, id).exists() || on_path(id)
+}
+
+fn claude_settings(home: &Path) -> PathBuf {
+    home.join(".claude").join("settings.json")
+}
+
+fn codex_config(home: &Path) -> PathBuf {
+    home.join(".codex").join("config.toml")
+}
+
+/// opencode.json 이나 opencode.jsonc 중 있는 쪽(둘 다 없으면 .json).
+fn opencode_config(home: &Path) -> PathBuf {
+    let dir = agent_dir(home, "opencode");
+    for name in ["opencode.json", "opencode.jsonc"] {
+        let p = dir.join(name);
+        if p.exists() {
+            return p;
+        }
+    }
+    dir.join("opencode.json")
+}
+
+fn pi_models(home: &Path) -> PathBuf {
+    agent_dir(home, "pi").join("models.json")
+}
+
+fn pi_settings(home: &Path) -> PathBuf {
+    agent_dir(home, "pi").join("settings.json")
+}
+
+fn goose_config(home: &Path) -> PathBuf {
+    agent_dir(home, "goose").join("config.yaml")
+}
+
+fn hermes_config(home: &Path) -> PathBuf {
+    agent_dir(home, "hermes").join("config.yaml")
+}
+
+fn openclaw_config(home: &Path) -> PathBuf {
+    agent_dir(home, "openclaw").join("openclaw.json")
+}
+
+/// llm-pi-ai 엔트리가 있는 DSH 프로파일 패치 파일들(web·headless·tui …).
+fn dsh_patches(home: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let profiles = agent_dir(home, "dsh").join("profiles");
+    if let Ok(rd) = std::fs::read_dir(&profiles) {
+        for e in rd.flatten() {
+            let p = e.path().join("cordis.patch.yml");
+            if std::fs::read_to_string(&p).map(|t| t.contains("- id: llm-pi-ai")).unwrap_or(false) {
+                out.push(p);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// 건드리는 설정 파일 목록 — 목록 표시·적용 결과에 쓴다.
+fn agent_config_files(home: &Path, id: &str) -> Vec<PathBuf> {
+    match id {
+        "claude" => vec![claude_settings(home)],
+        "codex" => vec![codex_config(home)],
+        "opencode" => vec![opencode_config(home)],
+        "pi" => vec![pi_models(home), pi_settings(home)],
+        "goose" => vec![goose_config(home)],
+        "hermes" => vec![hermes_config(home)],
+        "openclaw" => vec![openclaw_config(home)],
+        "dsh" => dsh_patches(home),
+        _ => Vec::new(),
+    }
+}
+
+/// 적용 결과 하나: 쓴 파일과 그 직전 사본.
+struct Written {
+    path: PathBuf,
+    backup: Option<PathBuf>,
+}
+
+fn invalid(msg: String) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, msg)
+}
+
+/// UTC 날짜시각(YYYYMMDD-HHMMSS) — 백업 파일 이름용. 달력 계산은 Hinnant 의 알고리즘.
+fn timestamp() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (days, rem) = (secs / 86400, secs % 86400);
+    let z = days as i64 + 719468;
+    let (era, doe) = (z.div_euclid(146097), z.rem_euclid(146097));
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    format!(
+        "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
+        if m <= 2 { y + 1 } else { y },
+        m,
+        d,
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+/// 파일을 쓰기 전에 원본을 <파일>.bak-vibe-proxy-<날짜시각> 으로 남긴다(내용이 같으면 안 남김).
+fn write_text_backup(path: &Path, text: &str) -> std::io::Result<Written> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut backup = None;
+    if path.exists() {
+        let old = std::fs::read(path)?;
+        if old != text.as_bytes() {
+            let b = PathBuf::from(format!("{}.bak-vibe-proxy-{}", path.display(), timestamp()));
+            std::fs::copy(path, &b)?;
+            backup = Some(b);
+        }
+    }
+    std::fs::write(path, text)?;
+    Ok(Written { path: path.to_path_buf(), backup })
+}
+
+fn join_lines(lines: &[String]) -> String {
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+fn read_json_object(path: &Path) -> std::io::Result<Map<String, Value>> {
+    match std::fs::read_to_string(path) {
+        Ok(s) => match serde_json::from_str::<Value>(&s) {
+            Ok(Value::Object(m)) => Ok(m),
+            Ok(_) | Err(_) => Err(invalid(format!(
+                "{} is not a JSON object — vibe-proxy refuses to guess, edit it by hand",
+                path.display()
+            ))),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Map::new()),
+        Err(e) => Err(e),
+    }
+}
+
+fn write_json_backup(path: &Path, obj: &Map<String, Value>) -> std::io::Result<Written> {
+    let mut text = serde_json::to_string_pretty(&Value::Object(obj.clone()))
+        .map_err(|e| invalid(format!("{}", e)))?;
+    text.push('\n');
+    write_text_backup(path, &text)
+}
+
+/// 객체 안의 객체를 얻는다(없거나 객체가 아니면 빈 객체로 교체).
+fn object_mut<'a>(obj: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<String, Value> {
+    let e = obj.entry(key.to_string()).or_insert_with(|| Value::Object(Map::new()));
+    if !e.is_object() {
+        *e = Value::Object(Map::new());
+    }
+    e.as_object_mut().unwrap()
+}
+
+fn read_trimmed(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_default()
+}
+
+// ---- JSONC(주석·뒤쉼표 허용) 최소 스캐너 — opencode.json 용 ----------------------
+
+/// 객체 멤버 하나의 위치: key 시작, 값 시작·끝.
+struct Member {
+    key: String,
+    value_start: usize,
+    value_end: usize,
+}
+
+struct Js<'a> {
+    s: &'a [u8],
+    i: usize,
+}
+
+impl<'a> Js<'a> {
+    fn new(s: &'a str) -> Self {
+        Js { s: s.as_bytes(), i: 0 }
+    }
+
+    fn skip_ws(&mut self) {
+        loop {
+            while self.i < self.s.len() && self.s[self.i].is_ascii_whitespace() {
+                self.i += 1;
+            }
+            if self.s[self.i..].starts_with(b"//") {
+                while self.i < self.s.len() && self.s[self.i] != b'\n' {
+                    self.i += 1;
+                }
+            } else if self.s[self.i..].starts_with(b"/*") {
+                self.i += 2;
+                while self.i < self.s.len() && !self.s[self.i..].starts_with(b"*/") {
+                    self.i += 1;
+                }
+                self.i = (self.i + 2).min(self.s.len());
+            } else {
+                return;
+            }
+        }
+    }
+
+    /// 따옴표 위치에서 닫는 따옴표 뒤로.
+    fn skip_string(&mut self) {
+        self.i += 1;
+        while self.i < self.s.len() {
+            match self.s[self.i] {
+                b'\\' => self.i += 2,
+                b'"' => {
+                    self.i += 1;
+                    return;
+                }
+                _ => self.i += 1,
+            }
+        }
+    }
+
+    /// 값 시작 위치에서 값 끝 위치로.
+    fn value_end(&mut self) -> usize {
+        match self.s.get(self.i) {
+            Some(b'"') => {
+                self.skip_string();
+                self.i
+            }
+            Some(b'{') | Some(b'[') => {
+                let mut depth = 0usize;
+                loop {
+                    self.skip_ws();
+                    match self.s.get(self.i) {
+                        None => return self.i,
+                        Some(b'"') => self.skip_string(),
+                        Some(b'{') | Some(b'[') => {
+                            depth += 1;
+                            self.i += 1;
+                        }
+                        Some(b'}') | Some(b']') => {
+                            depth -= 1;
+                            self.i += 1;
+                            if depth == 0 {
+                                return self.i;
+                            }
+                        }
+                        _ => self.i += 1,
+                    }
+                }
+            }
+            _ => {
+                while self.i < self.s.len()
+                    && !matches!(self.s[self.i], b',' | b'}' | b']')
+                    && !self.s[self.i].is_ascii_whitespace()
+                {
+                    self.i += 1;
+                }
+                self.i
+            }
+        }
+    }
+
+    /// s[open] == '{' 인 객체의 멤버들을 훑는다.
+    fn members(&mut self, open: usize) -> Option<Vec<Member>> {
+        if self.s.get(open) != Some(&b'{') {
+            return None;
+        }
+        self.i = open + 1;
+        let mut out = Vec::new();
+        loop {
+            self.skip_ws();
+            match self.s.get(self.i) {
+                Some(b'}') => return Some(out),
+                Some(b'"') => {}
+                _ => return None,
+            }
+            let ks = self.i;
+            self.skip_string();
+            let key: String = serde_json::from_slice(&self.s[ks..self.i]).unwrap_or_default();
+            self.skip_ws();
+            if self.s.get(self.i) != Some(&b':') {
+                return None;
+            }
+            self.i += 1;
+            self.skip_ws();
+            let value_start = self.i;
+            let value_end = self.value_end();
+            out.push(Member { key, value_start, value_end });
+            self.skip_ws();
+            match self.s.get(self.i) {
+                Some(b',') => self.i += 1,
+                Some(b'}') => return Some(out),
+                _ => return None,
+            }
+        }
+    }
+}
+
+/// 루트 객체의 여는 괄호 위치.
+fn jsonc_root(text: &str) -> Option<usize> {
+    let mut js = Js::new(text);
+    js.skip_ws();
+    if js.s.get(js.i) == Some(&b'{') {
+        Some(js.i)
+    } else {
+        None
+    }
+}
+
+fn jsonc_find(text: &str, path: &[&str]) -> Option<Member> {
+    let mut open = jsonc_root(text)?;
+    for (n, key) in path.iter().enumerate() {
+        let members = Js::new(text).members(open)?;
+        let m = members.into_iter().find(|m| m.key == *key)?;
+        if n + 1 < path.len() {
+            open = m.value_start;
+        } else {
+            return Some(m);
+        }
+    }
+    None
+}
+
+fn jsonc_get_string(text: &str, path: &[&str]) -> Option<String> {
+    let m = jsonc_find(text, path)?;
+    serde_json::from_slice::<Value>(text.as_bytes()[m.value_start..m.value_end].as_ref())
+        .ok()?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// JSONC 텍스트에서 path 위치의 값을 new_value(원문 그대로)로 바꾼다. 없으면
+/// 해당 객체에 멤버로 넣는다(중간 객체가 없으면 빈 객체로 만든다). 루트가 객체가 아니면 None.
+fn jsonc_set(text: &str, path: &[&str], new_value: &str) -> Option<String> {
+    let mut s = text.to_string();
+    let mut open = jsonc_root(&s)?;
+    for key in &path[..path.len() - 1] {
+        let found = Js::new(&s).members(open)?.into_iter().find(|m| m.key == *key);
+        open = match found {
+            Some(m) if s.as_bytes()[m.value_start] == b'{' => m.value_start,
+            Some(_) => return None, // 중간이 객체가 아니다 — 건드리지 않는다
+            None => {
+                let at = open + 1;
+                s.insert_str(at, &format!("\n  \"{}\": {{}},", key));
+                at + s[at..].find('{')?
+            }
+        };
+    }
+    let last = path[path.len() - 1];
+    let found = Js::new(&s).members(open)?.into_iter().find(|m| m.key == last);
+    match found {
+        Some(m) => s.replace_range(m.value_start..m.value_end, new_value),
+        None => s.insert_str(open + 1, &format!("\n    \"{}\": {},", last, new_value)),
+    }
+    Some(s)
+}
+
+// ---- TOML 최소 편집 — codex config.toml 용 --------------------------------------
+
+/// `key = …` 줄의 key(테이블 헤더·주석·빈 줄은 None).
+fn toml_line_key(line: &str) -> Option<&str> {
+    let t = line.trim_start();
+    if t.starts_with('#') || t.starts_with('[') {
+        return None;
+    }
+    let (k, rest) = t.split_once('=')?;
+    let k = k.trim();
+    if k.is_empty() || k.contains(' ') || rest.trim_start().starts_with('=') {
+        return None;
+    }
+    Some(k)
+}
+
+fn toml_first_table(lines: &[String]) -> usize {
+    lines.iter().position(|l| l.trim_start().starts_with('[')).unwrap_or(lines.len())
+}
+
+/// 최상위 `key = …` 줄을 바꾸거나, 없으면 첫 `[table]` 앞에 넣는다.
+fn toml_set_top(text: &str, key: &str, value: &str) -> String {
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let limit = toml_first_table(&lines);
+    let line = format!("{} = {}", key, value);
+    if let Some(i) = (0..limit).find(|&i| toml_line_key(&lines[i]) == Some(key)) {
+        let indent: String = lines[i].chars().take_while(|c| *c == ' ' || *c == '\t').collect();
+        lines[i] = format!("{}{}", indent, line);
+    } else {
+        lines.insert(limit, line);
+    }
+    join_lines(&lines)
+}
+
+fn toml_get_top(text: &str, key: &str) -> Option<String> {
+    text.lines()
+        .take_while(|l| !l.trim_start().starts_with('['))
+        .find(|l| toml_line_key(l) == Some(key))
+        .map(|l| l.split_once('=').unwrap().1.trim().trim_matches('"').to_string())
+}
+
+/// `[header]` 테이블을 통째로 바꾸거나 없으면 끝에 추가한다.
+fn toml_set_table(text: &str, header: &str, body: &str) -> String {
+    let want = format!("[{}]", header);
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let repl: Vec<String> = std::iter::once(want.clone()).chain(body.lines().map(str::to_string)).collect();
+    let repl_len = repl.len();
+    match lines.iter().position(|l| l.trim() == want) {
+        Some(i) => {
+            let end = (i + 1..lines.len())
+                .find(|&j| lines[j].trim_start().starts_with('['))
+                .unwrap_or(lines.len());
+            lines.splice(i..end, repl);
+            let after = i + repl_len;
+            if lines.get(after).map(|l| l.trim_start().starts_with('[')).unwrap_or(false) {
+                lines.insert(after, String::new());
+            }
+        }
+        None => {
+            if lines.last().map(|l| !l.is_empty()).unwrap_or(false) {
+                lines.push(String::new());
+            }
+            lines.extend(repl);
+        }
+    }
+    join_lines(&lines)
+}
+
+// ---- YAML 최소 편집 — goose·hermes config.yaml, DSH 패치용 -----------------------
+
+fn yaml_indent(line: &str) -> usize {
+    line.chars().take_while(|c| *c == ' ').count()
+}
+
+/// `key:` 또는 `key: value` 줄의 key(리스트 항목·주석은 None).
+fn yaml_key(line: &str) -> Option<&str> {
+    let t = line.trim_start();
+    if t.starts_with('#') || t.starts_with('-') {
+        return None;
+    }
+    let (k, _) = t.split_once(':')?;
+    let k = k.trim();
+    if k.is_empty() || k.contains(' ') {
+        None
+    } else {
+        Some(k)
+    }
+}
+
+fn yaml_quote(v: &str) -> String {
+    if v.is_empty() || v.contains(':') || v.contains('#') || v.starts_with(' ') {
+        format!("\"{}\"", v.replace('"', "\\\""))
+    } else {
+        v.to_string()
+    }
+}
+
+/// 최상위 `key: value` 줄을 바꾸거나 없으면 끝에 넣는다.
+fn yaml_set_top(text: &str, key: &str, value: &str) -> String {
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let line = format!("{}: {}", key, yaml_quote(value));
+    match lines.iter().position(|l| yaml_key(l) == Some(key) && yaml_indent(l) == 0) {
+        Some(i) => lines[i] = line,
+        None => {
+            if lines.last().map(|l| !l.is_empty()).unwrap_or(false) {
+                lines.push(String::new());
+            }
+            lines.push(line);
+        }
+    }
+    join_lines(&lines)
+}
+
+/// `parent:` 블록(자식 들여쓰기 2) 안의 `key: value` 를 바꾼다. 없고 create 면 블록 끝에
+/// 넣는다(부모가 없으면 만든다). create 가 아니면 있을 때만 바꾼다.
+fn yaml_set_nested(text: &str, parent: &str, key: &str, value: &str, create: bool) -> String {
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let start = match lines.iter().position(|l| yaml_key(l) == Some(parent) && yaml_indent(l) == 0) {
+        Some(s) => s,
+        None if !create => return join_lines(&lines),
+        None => {
+            if lines.last().map(|l| !l.is_empty()).unwrap_or(false) {
+                lines.push(String::new());
+            }
+            lines.push(format!("{}:", parent));
+            lines.len() - 1
+        }
+    };
+    let end = (start + 1..lines.len())
+        .find(|&i| !lines[i].trim().is_empty() && yaml_indent(&lines[i]) == 0)
+        .unwrap_or(lines.len());
+    let line = format!("  {}: {}", key, yaml_quote(value));
+    match (start + 1..end).find(|&i| yaml_key(&lines[i]) == Some(key)) {
+        Some(i) => lines[i] = line,
+        None if create => lines.insert(end, line),
+        None => {}
+    }
+    join_lines(&lines)
+}
+
+fn yaml_get_top(text: &str, key: &str) -> Option<String> {
+    text.lines()
+        .find(|l| yaml_key(l) == Some(key) && yaml_indent(l) == 0)
+        .map(|l| yaml_unquote(l.split_once(':').unwrap().1.trim()))
+}
+
+fn yaml_get_nested(text: &str, parent: &str, key: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.iter().position(|l| yaml_key(l) == Some(parent) && yaml_indent(l) == 0)?;
+    let end = (start + 1..lines.len())
+        .find(|&i| !lines[i].trim().is_empty() && yaml_indent(lines[i]) == 0)
+        .unwrap_or(lines.len());
+    lines[start + 1..end]
+        .iter()
+        .find(|l| yaml_key(l) == Some(key))
+        .map(|l| yaml_unquote(l.split_once(':').unwrap().1.trim()))
+}
+
+fn yaml_unquote(v: &str) -> String {
+    let v = v.trim();
+    if v.len() >= 2 && ((v.starts_with('"') && v.ends_with('"')) || (v.starts_with('\'') && v.ends_with('\''))) {
+        v[1..v.len() - 1].to_string()
+    } else {
+        v.to_string()
+    }
+}
+
+/// `- id: <id>` 엔트리의 줄 범위 [start, end) — 다음 `- id:` 전까지.
+fn entry_span(lines: &[String], id: &str) -> Option<(usize, usize)> {
+    let start = lines.iter().position(|l| l == &format!("- id: {}", id))?;
+    let end = (start + 1..lines.len())
+        .find(|&i| lines[i].starts_with("- id:"))
+        .unwrap_or(lines.len());
+    Some((start, end))
+}
+
+/// DSH 프로파일 패치(cordis.patch.yml): llm-pi-ai 의 providers 에 vibe-proxy 블록을
+/// 넣고(있으면 통째로 교체), agent-default-model 의 provider/model 을 바꾼다.
+/// 엔트리 구조가 다르면 None(건드리지 않음).
+fn dsh_patch(text: &str, provider_block: &str, model: &str) -> Option<String> {
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let (s, e) = entry_span(&lines, "llm-pi-ai")?;
+    // 보통 `    providers:` 다음에 중첩 키가 오고, 비어 있으면 `    providers: {}` 한 줄이다
+    let prov = (s..e).find(|&i| lines[i] == "    providers:" || lines[i].trim_end() == "    providers: {}")?;
+    let block: Vec<String> = provider_block.lines().map(str::to_string).collect();
+    if lines[prov].trim_end() == "    providers: {}" {
+        lines[prov] = "    providers:".to_string();
+    }
+    match (prov + 1..e).find(|&i| lines[i].starts_with("      vibe-proxy:")) {
+        Some(i) => {
+            let bend = (i + 1..e)
+                .find(|&j| !lines[j].trim().is_empty() && yaml_indent(&lines[j]) <= 6)
+                .unwrap_or(e);
+            lines.splice(i..bend, block);
+        }
+        None => {
+            lines.splice(prov + 1..prov + 1, block);
+        }
+    }
+    let (s, e) = entry_span(&lines, "agent-default-model")?;
+    for (k, v) in [("provider", "vibe-proxy"), ("model", model)] {
+        match (s..e).find(|i| lines[*i].starts_with(&format!("    {}:", k))) {
+            Some(i) => lines[i] = format!("    {}: {}", k, v),
+            None => {
+                let cfg = (s..e).position(|i| lines[i] == "  config:")?;
+                lines.insert(s + cfg + 1, format!("    {}: {}", k, v));
+            }
+        }
+    }
+    Some(join_lines(&lines))
+}
+
+// ---- 에이전트별 적용·상태 ----------------------------------------------------------
+
+/// 에이전트에 모델을 세팅한다. 쓴 파일 목록을 돌려준다.
+fn apply_agent(home: &Path, id: &str, model: &str, base: &str, key: Option<&str>) -> std::io::Result<Vec<Written>> {
+    let need_key = |agent: &str| -> std::io::Result<&str> {
+        key.ok_or_else(|| {
+            invalid(format!(
+                "{} needs an API key in its config — run `vibe-proxy login` first",
+                agent
+            ))
+        })
+    };
+    match id {
+        "claude" => {
+            let k = need_key("Claude Code")?;
+            let mut obj = read_json_object(&claude_settings(home))?;
+            obj.insert("model".into(), json!(model));
+            let env = object_mut(&mut obj, "env");
+            env.insert("ANTHROPIC_BASE_URL".into(), json!(agent_base(id, base)));
+            env.insert("ANTHROPIC_MODEL".into(), json!(model));
+            // AUTH_TOKEN 이 남아 있으면 AUTH_TOKEN 이 우선이라 바꿔치운다
+            env.insert("ANTHROPIC_API_KEY".into(), json!(k));
+            env.insert("ANTHROPIC_AUTH_TOKEN".into(), json!(k));
+            Ok(vec![write_json_backup(&claude_settings(home), &obj)?])
+        }
+        "codex" => {
+            // 키는 env_key 없이 — 인증 헤더가 없으면 프록시가 저장된 키를 넣는다
+            let text = read_trimmed(&codex_config(home));
+            let text = toml_set_top(&text, "model", &format!("\"{}\"", model));
+            let text = toml_set_top(&text, "model_provider", "\"vibe-proxy\"");
+            let table = format!(
+                "name = \"vibe-proxy (Mistral Vibe)\"\nbase_url = \"{}\"\nwire_api = \"responses\"\n",
+                agent_base(id, base)
+            );
+            let text = toml_set_table(&text, "model_providers.vibe-proxy", &table);
+            Ok(vec![write_text_backup(&codex_config(home), &text)?])
+        }
+        "opencode" => {
+            let path = opencode_config(home);
+            // 파일이 없거나 비었으면 빈 객체에서 시작한다
+            let text = match read_trimmed(&path) {
+                t if t.trim().is_empty() => "{\n}\n".to_string(),
+                t => t,
+            };
+            let mut provider = json!({
+                "npm": "@ai-sdk/openai-compatible",
+                "name": "vibe-proxy (Mistral Vibe)",
+                "options": { "baseURL": agent_base(id, base) },
+                "models": { model: { "name": format!("{} (vibe-proxy)", model) } }
+            });
+            if let Some(k) = key {
+                provider["options"]["apiKey"] = json!(k);
+            }
+            let entry = serde_json::to_string_pretty(&provider).map_err(|e| invalid(format!("{}", e)))?;
+            // 들여쓰기 4 로 다시 맞춘다(루트의 provider 객체 안)
+            let entry = entry.lines().enumerate().map(|(n, l)| if n == 0 { l.to_string() } else { format!("  {}", l) }).collect::<Vec<_>>().join("\n");
+            let text = jsonc_set(&text, &["provider", "vibe-proxy"], &entry)
+                .ok_or_else(|| invalid(format!("{} is not a JSON object — edit it by hand", path.display())))?;
+            let text = jsonc_set(&text, &["model"], &format!("\"vibe-proxy/{}\"", model))
+                .ok_or_else(|| invalid("could not set the default model".into()))?;
+            Ok(vec![write_text_backup(&path, &text)?])
+        }
+        "pi" => {
+            let k = need_key("pi")?;
+            let mut models = read_json_object(&pi_models(home))?;
+            let mut p = json!({
+                "name": "vibe-proxy (Mistral Vibe)",
+                "baseUrl": agent_base(id, base),
+                "api": "openai-completions",
+                "models": [{ "id": model, "name": format!("{} (vibe-proxy)", model), "input": ["text"] }]
+            });
+            p["apiKey"] = json!(k);
+            object_mut(&mut models, "providers").insert("vibe-proxy".into(), p);
+            let mut settings = read_json_object(&pi_settings(home))?;
+            settings.insert("defaultProvider".into(), json!("vibe-proxy"));
+            settings.insert("defaultModel".into(), json!(model));
+            Ok(vec![
+                write_json_backup(&pi_models(home), &models)?,
+                write_json_backup(&pi_settings(home), &settings)?,
+            ])
+        }
+        "goose" => {
+            let k = need_key("Goose")?;
+            let text = read_trimmed(&goose_config(home));
+            let text = yaml_set_top(&text, "GOOSE_PROVIDER", "openai");
+            let text = yaml_set_top(&text, "GOOSE_MODEL", model);
+            let text = yaml_set_nested(&text, "openai", "OPENAI_HOST", &agent_base(id, base), true);
+            let text = yaml_set_nested(&text, "openai", "OPENAI_API_KEY", k, true);
+            Ok(vec![write_text_backup(&goose_config(home), &text)?])
+        }
+        "hermes" => {
+            let k = need_key("Hermes")?;
+            let text = read_trimmed(&hermes_config(home));
+            let text = yaml_set_nested(&text, "model", "default", model, true);
+            let text = yaml_set_nested(&text, "model", "model", model, false); // 옛 키 이름
+            let text = yaml_set_nested(&text, "model", "provider", "custom", true);
+            let text = yaml_set_nested(&text, "model", "base_url", &agent_base(id, base), true);
+            let text = yaml_set_nested(&text, "model", "api_key", k, true);
+            Ok(vec![write_text_backup(&hermes_config(home), &text)?])
+        }
+        "openclaw" => {
+            let mut obj = read_json_object(&openclaw_config(home))?;
+            let mut p = json!({
+                "baseUrl": agent_base(id, base),
+                "api": "openai-completions",
+                "models": [{ "id": model, "name": format!("{} (vibe-proxy)", model) }]
+            });
+            if let Some(k) = key {
+                p["apiKey"] = json!(k);
+            }
+            object_mut(object_mut(&mut obj, "models"), "providers").insert("vibe-proxy".into(), p);
+            let defaults = object_mut(object_mut(&mut obj, "agents"), "defaults");
+            let primary = format!("vibe-proxy/{}", model);
+            object_mut(defaults, "model").insert("primary".into(), json!(primary));
+            // models 허용 목록이 있으면 그곳에도 넣어야 쓸 수 있다
+            if let Some(Value::Object(allow)) = defaults.get_mut("models") {
+                allow.insert(primary, json!({}));
+            }
+            Ok(vec![write_json_backup(&openclaw_config(home), &obj)?])
+        }
+        "dsh" => {
+            let patches = dsh_patches(home);
+            if patches.is_empty() {
+                return Err(invalid("no DSH profile with an llm-pi-ai entry under ~/.dsh/profiles/*/cordis.patch.yml".into()));
+            }
+            let block = format!(
+                "      vibe-proxy:\n        displayName: vibe-proxy (Mistral Vibe)\n        api: openai-completions\n        baseURL: {}\n        retryPolicy:\n          mode: normal\n          maxRetries: 3\n        models:\n          - id: {}\n            name: {} (vibe-proxy)\n",
+                agent_base(id, base), model, model
+            );
+            let mut out = Vec::new();
+            for p in patches {
+                let text = read_trimmed(&p);
+                let text = dsh_patch(&text, &block, model).ok_or_else(|| invalid(format!("unexpected layout in {}", p.display())))?;
+                out.push(write_text_backup(&p, &text)?);
+            }
+            Ok(out)
+        }
+        _ => Err(invalid(format!("unknown agent: {}", id))),
+    }
+}
+
+/// 그 에이전트가 이미 vibe-proxy 를 쓰게 되어 있으면 모델 이름.
+fn agent_status(home: &Path, id: &str, _base: &str) -> Option<String> {
+    match id {
+        "claude" => {
+            let obj = read_json_object(&claude_settings(home)).ok()?;
+            let env = obj.get("env")?.as_object()?;
+            let u = env.get("ANTHROPIC_BASE_URL")?.as_str()?;
+            if u.trim_end_matches('/').ends_with("/claude") {
+                env.get("ANTHROPIC_MODEL").and_then(Value::as_str).map(str::to_string)
+            } else {
+                None
+            }
+        }
+        "codex" => {
+            let text = read_trimmed(&codex_config(home));
+            (toml_get_top(&text, "model_provider").as_deref() == Some("vibe-proxy"))
+                .then(|| toml_get_top(&text, "model"))
+                .flatten()
+        }
+        "opencode" => jsonc_get_string(&read_trimmed(&opencode_config(home)), &["model"])
+            .and_then(|m| m.strip_prefix("vibe-proxy/").map(str::to_string)),
+        "pi" => {
+            let s = read_json_object(&pi_settings(home)).ok()?;
+            (s.get("defaultProvider").and_then(Value::as_str) == Some("vibe-proxy"))
+                .then(|| s.get("defaultModel").and_then(Value::as_str).map(str::to_string))
+                .flatten()
+        }
+        "goose" => {
+            let t = read_trimmed(&goose_config(home));
+            let host = yaml_get_nested(&t, "openai", "OPENAI_HOST")?;
+            (yaml_get_top(&t, "GOOSE_PROVIDER").as_deref() == Some("openai")
+                && host.trim_end_matches('/').ends_with("/openai"))
+                .then(|| yaml_get_top(&t, "GOOSE_MODEL"))
+                .flatten()
+        }
+        "hermes" => {
+            let t = read_trimmed(&hermes_config(home));
+            let u = yaml_get_nested(&t, "model", "base_url")?;
+            u.contains("/openai/")
+                .then(|| yaml_get_nested(&t, "model", "default").or_else(|| yaml_get_nested(&t, "model", "model")))
+                .flatten()
+        }
+        "openclaw" => {
+            let obj = read_json_object(&openclaw_config(home)).ok()?;
+            obj.get("agents")?.get("defaults")?.get("model")?.get("primary")?.as_str()?.strip_prefix("vibe-proxy/").map(str::to_string)
+        }
+        "dsh" => dsh_patches(home).iter().find_map(|p| {
+            let lines: Vec<String> = read_trimmed(p).lines().map(str::to_string).collect();
+            let (s, e) = entry_span(&lines, "agent-default-model")?;
+            ((s..e).any(|i| lines[i] == "    provider: vibe-proxy")).then(|| {
+                (s..e).find(|&i| lines[i].starts_with("    model:")).map(|i| yaml_unquote(lines[i].split_once(':').unwrap().1))
+            }).flatten()
+        }),
+        _ => None,
+    }
+}
+
+fn tilde(p: &Path, home: &Path) -> String {
+    match p.strip_prefix(home) {
+        Ok(r) => format!("~/{}", r.display()),
+        Err(_) => p.display().to_string(),
+    }
+}
+
+// ---- 모델 목록 ---------------------------------------------------------------------
+
+/// 대화 모델이 아닌 것(임베딩·전사·음성·OCR)은 목록에서 뺀다.
+fn is_non_chat_model(id: &str) -> bool {
+    let l = id.to_ascii_lowercase();
+    ["embed", "transcribe", "moderation", "voxtral", "whisper", "audio", "tts", "ocr", "-asr"]
+        .iter()
+        .any(|k| l.contains(k))
+}
+
+/// 패밀리 우선순위(large → medium → small → magistral → codestral → glm → 나머지).
+fn model_rank(id: &str) -> u8 {
+    let l = id.to_ascii_lowercase();
+    if l.starts_with("mistral-large") {
+        0
+    } else if l.starts_with("mistral-medium") {
+        1
+    } else if l.starts_with("mistral-small") {
+        2
+    } else if l.starts_with("magistral") {
+        3
+    } else if l.starts_with("codestral") {
+        4
+    } else if l.contains("glm") {
+        5
+    } else {
+        6
+    }
+}
+
+/// /v1/models 응답 본문 → 정리된 모델 id 목록.
+fn parse_models(body: &[u8]) -> Vec<String> {
+    let mut ids: Vec<String> = serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("data").and_then(Value::as_array).map(|a| a.clone()))
+        .map(|a| a.iter().filter_map(|m| vstr(m, "id").map(str::to_string)).collect())
+        .unwrap_or_default();
+    ids.retain(|id| !is_non_chat_model(id));
+    ids.sort_by(|a, b| model_rank(a).cmp(&model_rank(b)).then_with(|| a.cmp(b)));
+    ids.dedup();
+    ids
+}
+
+/// 모델 목록: 실행 중인 로컬 프록시 → 실패 시 저장된 키로 업스트림 직접.
+fn fetch_models(base: &str, key: Option<&str>) -> Result<Vec<String>, String> {
+    let url = format!("{}/v1/models", base.trim_end_matches('/'));
+    match http_get_auth(&url, None) {
+        Ok((200, body)) => return Ok(parse_models(&body)),
+        Ok((status, _)) => return Err(format!("local proxy answered HTTP {} for /v1/models", status)),
+        Err(_) => {}
+    }
+    let upstream = std::env::var("VIBE_PROXY_UPSTREAM").unwrap_or_else(|_| "https://api.mistral.ai".into());
+    match key {
+        Some(k) => match http_get_auth(&format!("{}/v1/models", upstream.trim_end_matches('/')), Some(k)) {
+            Ok((200, body)) => Ok(parse_models(&body)),
+            Ok((status, _)) => Err(format!("upstream answered HTTP {} for /v1/models", status)),
+            Err(e) => Err(format!("vibe-proxy is not running and the upstream is unreachable: {}", e)),
+        },
+        None => Err("vibe-proxy is not running (vibe-proxy on) and there is no stored key (vibe-proxy login)".into()),
+    }
+}
+
+/// 클라이언트 설정에 적을 base URL: 플래그 > 유닛 파일 > 기본값. 0.0.0.0 은 127.0.0.1 로.
+fn provider_base_url(args: &[String]) -> String {
+    let unit = std::fs::read_to_string(unit_path()).ok();
+    let host = flag_value(args, "--host")
+        .or_else(|| unit.as_deref().and_then(|t| unit_env(t, "VIBE_PROXY_HOST")))
+        .unwrap_or_else(|| "127.0.0.1".into());
+    let port = flag_value(args, "--port")
+        .or_else(|| unit.as_deref().and_then(|t| unit_env(t, "PORT")))
+        .unwrap_or_else(|| "8788".into());
+    let host = match host.trim_start_matches('[').trim_end_matches(']') {
+        "0.0.0.0" | "::" | "" => "127.0.0.1".to_string(),
+        h => h.to_string(),
+    };
+    format!("http://{}:{}", host, port)
+}
+
+// ---- TUI ----------------------------------------------------------------------------
+
+#[cfg(unix)]
+mod tty {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Termios {
+        c_iflag: u32,
+        c_oflag: u32,
+        c_cflag: u32,
+        c_lflag: u32,
+        c_line: u8,
+        c_cc: [u8; 32],
+        c_ispeed: u32,
+        c_ospeed: u32,
+    }
+
+    extern "C" {
+        fn tcgetattr(fd: i32, t: *mut Termios) -> i32;
+        fn tcsetattr(fd: i32, action: i32, t: *const Termios) -> i32;
+        fn isatty(fd: i32) -> i32;
+    }
+
+    // ICANON 과 TCSANOW 은 Linux 와 macOS 의 값이 다르다(ECHO 0x8 · ISIG 0x1 · IXON 0x400 은 같다)
+    #[cfg(target_os = "macos")]
+    const ICANON: u32 = 0x100;
+    #[cfg(not(target_os = "macos"))]
+    const ICANON: u32 = 0x2;
+    const ECHO: u32 = 0x8;
+    const ISIG: u32 = 0x1;
+    const IXON: u32 = 0x400;
+    #[cfg(target_os = "macos")]
+    const TCSANOW: i32 = 1;
+    #[cfg(not(target_os = "macos"))]
+    const TCSANOW: i32 = 0;
+
+    /// raw 모드 가드 — Drop 에서 원상복구(Ctrl-C 도 0x03 바이트로 들어와 직접 처리).
+    pub struct Raw {
+        orig: Termios,
+    }
+
+    impl Raw {
+        pub fn enter() -> Option<Raw> {
+            unsafe {
+                if isatty(0) == 0 || isatty(1) == 0 {
+                    return None;
+                }
+                let mut orig = Termios {
+                    c_iflag: 0,
+                    c_oflag: 0,
+                    c_cflag: 0,
+                    c_lflag: 0,
+                    c_line: 0,
+                    c_cc: [0; 32],
+                    c_ispeed: 0,
+                    c_ospeed: 0,
+                };
+                if tcgetattr(0, &mut orig) != 0 {
+                    return None;
+                }
+                let mut raw = orig;
+                raw.c_lflag &= !(ICANON | ECHO | ISIG);
+                raw.c_iflag &= !IXON;
+                if tcsetattr(0, TCSANOW, &raw) != 0 {
+                    return None;
+                }
+                Some(Raw { orig })
+            }
+        }
+    }
+
+    impl Drop for Raw {
+        fn drop(&mut self) {
+            unsafe {
+                tcsetattr(0, TCSANOW, &self.orig);
+            }
+        }
+    }
+
+    pub fn is_tty() -> bool {
+        unsafe { isatty(0) != 0 && isatty(1) != 0 }
+    }
+}
+
+#[cfg(not(unix))]
+mod tty {
+    pub struct Raw;
+    impl Raw {
+        pub fn enter() -> Option<Raw> {
+            None
+        }
+    }
+    pub fn is_tty() -> bool {
+        false
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Key {
+    Up,
+    Down,
+    Enter,
+    Back,
+    Backspace,
+    Char(char),
+    Quit,
+    Other,
+}
+
+thread_local! {
+    /// 한 번의 read 로 여러 키가 들어온 경우(붙여넣기·빠른 입력) 아직 소비하지 않은 바이트.
+    static PENDING: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// 터미널에서 키 하나. 방향키는 ESC 시퀀스, Ctrl-C·Ctrl-D 는 종료.
+fn read_key() -> Key {
+    use std::io::Read;
+    let mut buf: Vec<u8> = PENDING.with(|p| p.borrow_mut().drain(..).collect());
+    if buf.is_empty() {
+        let mut tmp = [0u8; 16];
+        let n = std::io::stdin().read(&mut tmp).unwrap_or(0);
+        if n == 0 {
+            return Key::Quit;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    let (used, key) = parse_key(&buf);
+    PENDING.with(|p| p.borrow_mut().extend_from_slice(&buf[used..]));
+    key
+}
+
+/// 버퍼 앞에서 키 하나를 해석해 (소비한 바이트 수, 키)를 돌려준다.
+fn parse_key(b: &[u8]) -> (usize, Key) {
+    match b {
+        [0x1b, b'[', b'A', ..] | [0x1b, b'O', b'A', ..] => (3, Key::Up),
+        [0x1b, b'[', b'5', b'~', ..] => (4, Key::Up),
+        [0x1b, b'[', b'B', ..] | [0x1b, b'O', b'B', ..] => (3, Key::Down),
+        [0x1b, b'[', b'6', b'~', ..] => (4, Key::Down),
+        [0x1b, ..] => (1, Key::Back),
+        [b'\r', ..] | [b'\n', ..] => (1, Key::Enter),
+        [0x03, ..] | [0x04, ..] => (1, Key::Quit),
+        [0x7f, ..] | [0x08, ..] => (1, Key::Backspace),
+        [c, ..] if (0x20..0x7f).contains(c) => (1, Key::Char(*c as char)),
+        [c, ..] if *c >= 0xc0 => {
+            // UTF-8 다중 바이트: 리드 바이트로 길이를 정해 한 글자만 소비한다
+            let n = match c {
+                0xf0..=0xf4 => 4,
+                0xe0..=0xef => 3,
+                _ => 2,
+            }
+            .min(b.len());
+            match std::str::from_utf8(&b[..n]) {
+                Ok(s) => (
+                    n,
+                    s.chars()
+                        .next()
+                        .filter(|c| !c.is_control())
+                        .map(Key::Char)
+                        .unwrap_or(Key::Other),
+                ),
+                Err(_) => (1, Key::Other),
+            }
+        }
+        _ => (1, Key::Other),
+    }
+}
+
+/// 프레임 단위 다시 그리기: 지난 프레임 줄 수만큼 올라가 지우고 다시 찍는다(깜빡임 없음).
+struct Screen {
+    drawn: usize,
+}
+
+impl Screen {
+    fn draw(&mut self, lines: &[String]) {
+        let mut out = String::new();
+        if self.drawn == 0 {
+            out.push_str("\x1b[2J\x1b[H");
+        } else {
+            out.push_str(&format!("\x1b[{}A\r\x1b[J", self.drawn));
+        }
+        for l in lines {
+            out.push_str(&clip_line(l, 100));
+            out.push('\n');
+        }
+        out.push_str("\x1b[?25l");
+        print!("{}", out);
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        self.drawn = lines.len();
+    }
+}
+
+/// 긴 줄은 잘라서 한 줄이 두 줄로 접히지 않게 한다(한글 등 넓은 글자는 2 로 센다).
+fn clip_line(s: &str, max: usize) -> String {
+    let mut out = String::new();
+    let mut w = 0;
+    for c in s.chars() {
+        let cw = if is_dense_script(c) { 2 } else { 1 };
+        if w + cw > max {
+            break;
+        }
+        out.push(c);
+        w += cw;
+    }
+    out
+}
+
+const ROWS: usize = 12;
+
+/// 선택 항목이 보이도록 스크롤 창의 시작 줄.
+fn window_start(sel: usize, len: usize) -> usize {
+    sel.saturating_sub(ROWS / 2).min(len.saturating_sub(ROWS))
+}
+
+enum View {
+    Agents {
+        sel: usize,
+        note: Option<(usize, bool, Vec<String>)>,
+    },
+    Models {
+        agent: usize,
+        sel: usize,
+        filter: String,
+    },
+}
+
+fn cmd_provider(args: &[String]) {
+    let home = home_dir();
+    let base = provider_base_url(args);
+    match args.first().map(String::as_str) {
+        None if tty::is_tty() => provider_tui(&home, &base),
+        Some("list") | None => provider_list(&home, &base),
+        Some(id) if AGENTS.iter().any(|a| a.0 == id) => {
+            let Some(model) = args.get(1) else {
+                eprintln!("usage: vibe-proxy provider {} <model>   (list: vibe-proxy provider list)", id);
+                std::process::exit(2);
+            };
+            match apply_agent(&home, id, model, &base, load_key().as_deref()) {
+                Ok(written) => {
+                    println!("✓ {} → {}", agent_name(id), model);
+                    for w in &written {
+                        print_written(w, &home);
+                    }
+                    println!("  base URL: {}", agent_base(id, &base));
+                }
+                Err(e) => {
+                    eprintln!("✗ {}: {}", agent_name(id), e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some(other) => {
+            eprintln!(
+                "unknown agent: {}  (supported: {})",
+                other,
+                AGENTS.iter().map(|a| a.0).collect::<Vec<_>>().join(", ")
+            );
+            std::process::exit(2);
+        }
+    }
+}
+
+fn print_written(w: &Written, home: &Path) {
+    match &w.backup {
+        Some(b) => println!("  wrote {}   (backup: {})", tilde(&w.path, home), tilde(b, home)),
+        None => println!("  wrote {}", tilde(&w.path, home)),
+    }
+}
+
+fn agent_rows(home: &Path, base: &str) -> Vec<(&'static str, &'static str, bool, Option<String>)> {
+    AGENTS
+        .iter()
+        .map(|a| (a.0, a.1, agent_installed(home, a.0), agent_status(home, a.0, base)))
+        .collect()
+}
+
+fn describe_status(status: &Option<String>) -> String {
+    match status {
+        Some(m) => format!("→ {}", m),
+        None => "not set up for vibe-proxy".to_string(),
+    }
+}
+
+fn describe_route(id: &str) -> &'static str {
+    match id {
+        "claude" => "Anthropic Messages",
+        "codex" => "OpenAI Responses",
+        "goose" => "OpenAI chat (host-only base)",
+        _ => "OpenAI chat",
+    }
+}
+
+fn provider_list(home: &Path, base: &str) {
+    println!("vibe-proxy provider — agents on this machine   (base {})", base);
+    println!();
+    for (id, name, installed, status) in agent_rows(home, base) {
+        let mark = if installed { "✓" } else { "·" };
+        let inst = if installed { "" } else { "  (not installed)" };
+        let files = agent_config_files(home, id)
+            .iter()
+            .map(|p| tilde(p, home))
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!("  {} {:<16} {:<28} {}  [{}; {}]{}", mark, name, describe_status(&status), files, describe_route(id), agent_base(id, base), inst);
+    }
+    println!();
+    match fetch_models(base, load_key().as_deref()) {
+        Ok(models) => println!("models   : {}", models.join(", ")),
+        Err(e) => println!("models   : unavailable — {}", e),
+    }
+    println!("set one  : vibe-proxy provider <agent> <model>    menu: vibe-proxy provider");
+}
+
+fn provider_tui(home: &Path, base: &str) {
+    let key = load_key();
+    let models = match fetch_models(&base, key.as_deref()) {
+        Ok(m) if !m.is_empty() => m,
+        Ok(_) => {
+            eprintln!("upstream lists no chat models");
+            return;
+        }
+        Err(e) => {
+            eprintln!("could not fetch the model list — {}", e);
+            return;
+        }
+    };
+    let mut rows = agent_rows(home, base);
+    let Some(raw) = tty::Raw::enter() else {
+        provider_list(home, &base);
+        eprintln!("\n(interactive picker needs a terminal)");
+        return;
+    };
+    let mut screen = Screen { drawn: 0 };
+    let mut view = View::Agents { sel: 0, note: None };
+    loop {
+        match &mut view {
+            View::Agents { sel, note } => {
+                let mut lines = vec![
+                    format!(" vibe-proxy provider — which agent should use vibe-proxy?      base {}", base),
+                    String::new(),
+                ];
+                for (n, (id, name, installed, status)) in rows.iter().enumerate() {
+                    let cursor = if n == *sel { "›" } else { " " };
+                    let mark = if *installed { "✓" } else { "·" };
+                    let tail = if *installed { "" } else { "  (not installed)" };
+                    lines.push(format!(
+                        " {} {} {:<16} {}   {}{}",
+                        cursor,
+                        mark,
+                        name,
+                        describe_status(status),
+                        describe_route(*id),
+                        tail
+                    ));
+                }
+                lines.push(String::new());
+                if let Some((agent, ok, detail)) = note {
+                    let (_, name, _, _) = rows[*agent];
+                    lines.push(if *ok {
+                        format!("  ✓ {} configured", name)
+                    } else {
+                        format!("  ✗ {} — nothing changed", name)
+                    });
+                    for d in detail {
+                        lines.push(format!("    {}", d));
+                    }
+                    lines.push(String::new());
+                }
+                lines.push("  ↑/↓ move   Enter pick a model   q quit".to_string());
+                screen.draw(&lines);
+                match read_key() {
+                    Key::Up => *sel = (*sel + rows.len() - 1) % rows.len(),
+                    Key::Down => *sel = (*sel + 1) % rows.len(),
+                    Key::Enter => view = View::Models { agent: *sel, sel: 0, filter: String::new() },
+                    Key::Char('q') | Key::Back | Key::Quit => break,
+                    _ => {}
+                }
+            }
+            View::Models { agent, sel, filter } => {
+                let (id, name, ..) = rows[*agent];
+                let list: Vec<&String> = models
+                    .iter()
+                    .filter(|m| filter.is_empty() || m.to_ascii_lowercase().contains(&filter.to_ascii_lowercase()))
+                    .collect();
+                let len = list.len();
+                *sel = (*sel).min(len.saturating_sub(1));
+                let start = window_start(*sel, len);
+                let mut lines = vec![format!(
+                    " vibe-proxy provider › {} — pick a model      {} models      filter: \"{}\"",
+                    name,
+                    models.len(),
+                    filter
+                )];
+                lines.push(String::new());
+                if start > 0 {
+                    lines.push(format!("    ↑ {} more", start));
+                }
+                for (n, m) in list[start..].iter().take(ROWS).enumerate() {
+                    let cursor = if start + n == *sel { "›" } else { " " };
+                    lines.push(format!("   {} {}", cursor, m));
+                }
+                let shown = (len - start).min(ROWS);
+                if start + shown < len {
+                    lines.push(format!("    ↓ {} more", len - start - shown));
+                }
+                if len == 0 {
+                    lines.push("    (no model matches)".to_string());
+                }
+                lines.push(String::new());
+                lines.push("  ↑/↓ move   Enter set   type to filter   Esc back   Ctrl-C quit".to_string());
+                screen.draw(&lines);
+                match read_key() {
+                    Key::Up if len > 0 => *sel = (*sel + len - 1) % len,
+                    Key::Down if len > 0 => *sel = (*sel + 1) % len,
+                    Key::Backspace => {
+                        filter.pop();
+                        *sel = 0;
+                    }
+                    Key::Char(c) => {
+                        filter.push(c);
+                        *sel = 0;
+                    }
+                    Key::Back => view = View::Agents { sel: *agent, note: None },
+                    Key::Quit => break,
+                    Key::Enter if len > 0 => {
+                        let model = list[*sel].clone();
+                        let (ok, detail) = match apply_agent(home, id, &model, &base, key.as_deref()) {
+                            Ok(written) => {
+                                let mut d = vec![format!("model: {}   base URL: {}", model, agent_base(id, &base))];
+                                for w in &written {
+                                    d.push(match &w.backup {
+                                        Some(b) => format!("wrote {}   (backup: {})", tilde(&w.path, home), tilde(b, home)),
+                                        None => format!("wrote {}", tilde(&w.path, home)),
+                                    });
+                                }
+                                (true, d)
+                            }
+                            Err(e) => (false, vec![format!("{}", e)]),
+                        };
+                        if ok {
+                            rows = agent_rows(home, base); // 방금 바뀐 상태를 목록에 바로 반영
+                        }
+                        view = View::Agents { sel: *agent, note: Some((*agent, ok, detail)) };
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    drop(raw);
+    println!("\x1b[?25h");
+    provider_list(home, &base);
 }
 
 // ---------------------------------------------------------------------------
@@ -1003,10 +2393,15 @@ fn inject_metadata(body: &[u8]) -> Option<Vec<u8>> {
     serde_json::to_vec(&serde_json::Value::Object(obj)).ok()
 }
 
+/// Mistral 이 chat/completions 에서 422 extra_forbidden 으로 거부하는 OpenAI 전용 최상위 필드.
+/// 엄격한 OpenAI 클라이언트(pi 등)가 기본으로 보내는 것들 — /openai 호환 경로에서 뺀다.
+const OPENAI_ONLY_FIELDS: &[&str] = &["store", "user", "seed", "web_search_options", "safety_identifier"];
+
 /// /openai 호환 경로의 chat/completions 본문 준비: metadata.call_source 주입과
 /// 함께, 업스트림이 금지하는 역주행 필드(model_id·reasoning_content)를 messages
 /// 에서 제거한다. Mistral 은 자기 응답의 model_id / reasoning_content 가 히스토리로
 /// 돌아오면 422 extra_forbidden 로 거부한다(grok CLI 이 그대로 되돌려 보낸다).
+/// 최상위의 OpenAI 전용 필드와 max_completion_tokens(max_tokens 와 함께 못 씀)도 정리한다.
 fn compat_prepare_body(body: &[u8]) -> Option<Vec<u8>> {
     let value: serde_json::Value = serde_json::from_slice(body).ok()?;
     let mut obj = match value {
@@ -1020,6 +2415,12 @@ fn compat_prepare_body(body: &[u8]) -> Option<Vec<u8>> {
                 o.remove("reasoning_content");
             }
         }
+    }
+    for k in OPENAI_ONLY_FIELDS {
+        obj.remove(*k);
+    }
+    if let Some(v) = obj.remove("max_completion_tokens") {
+        obj.entry("max_tokens").or_insert(v);
     }
     let mut md = match obj.get("metadata") {
         Some(serde_json::Value::Object(m)) => m.clone(),
@@ -1252,6 +2653,38 @@ fn transform_sse_line(line: &[u8]) -> Vec<u8> {
 // ---------------------------------------------------------------------------
 
 use serde_json::{json, Map, Value};
+
+/// /codex 호환 경로의 /responses 본문 준비. Mistral 의 Responses 엔드포인트는
+/// 클라이언트가 실행하는 function 툴만 받으므로 내장 툴(web_search·namespace 등)은 빼고,
+/// Codex 의 reasoning.effort(xhigh·minimal)는 모델별 허용 집합이 달라 400 이 나므로
+/// 모델 기본값을 쓰도록 뺀다. metadata.call_source 는 주입.
+fn codex_prepare_body(body: &[u8]) -> Option<Vec<u8>> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let mut obj = match value {
+        Value::Object(map) => map,
+        _ => return None,
+    };
+    if let Some(tools) = obj.get_mut("tools").and_then(|t| t.as_array_mut()) {
+        tools.retain(|t| vstr(t, "type") == Some("function"));
+        if tools.is_empty() {
+            obj.remove("tools");
+            obj.remove("tool_choice");
+        }
+    }
+    if let Some(r) = obj.get_mut("reasoning").and_then(|r| r.as_object_mut()) {
+        r.remove("effort");
+        if r.is_empty() {
+            obj.remove("reasoning");
+        }
+    }
+    let mut md = match obj.get("metadata") {
+        Some(Value::Object(m)) => m.clone(),
+        _ => Map::new(),
+    };
+    md.insert("call_source".into(), json!("vibe_code"));
+    obj.insert("metadata".into(), Value::Object(md));
+    serde_json::to_vec(&Value::Object(obj)).ok()
+}
 
 /// 클라이언트가 요청한 모델 이름 가운데 claude-* 를 바꿔 넣을 기본 Mistral 모델.
 /// haiku 계열(Claude Code 의 보조 작업용)은 더 가벼운 쪽으로.
@@ -1970,11 +3403,14 @@ fn forward_one(
     // /claude 는 Anthropic Messages API 를 Mistral chat/completions 로 왕역 번역한다.
     let compat = head.path.starts_with("/openai");
     let claude = head.path.starts_with("/claude");
+    let codex = head.path.starts_with("/codex");
     let path_only = head.path.split('?').next().unwrap_or(head.path.as_str());
     let mut up_path: &str = if compat {
         head.path.strip_prefix("/openai").unwrap_or("")
     } else if claude {
         head.path.strip_prefix("/claude").unwrap_or("")
+    } else if codex {
+        head.path.strip_prefix("/codex").unwrap_or("")
     } else {
         head.path.as_str()
     };
@@ -2025,14 +3461,17 @@ fn forward_one(
 
     // 주입: POST + chat/completions + 비어있지 않은 본문
     // (/openai 호환 경로는 역주행 금지 필드 제거도 같이 한다;
-    //  /claude 번역본에는 이미 metadata.call_source 가 들어 있다)
+    //  /claude 번역본에는 이미 metadata.call_source 가 들어 있다;
+    //  /codex 의 /responses 는 내장 툴 제거 + 주입 — Mistral Responses 엔드포인트용)
     let prepared_vec = if claude_req.is_none()
         && head.method == "POST"
-        && head.path.contains("chat/completions")
         && !body.is_empty()
+        && (head.path.contains("chat/completions") || (codex && path_only.ends_with("/responses")))
     {
         if compat {
             compat_prepare_body(body)
+        } else if codex {
+            codex_prepare_body(body)
         } else {
             inject_metadata(body)
         }
@@ -2724,5 +4163,284 @@ mod tests {
         let long = "가".repeat(3000);
         let e = parse(anthropic_error_body(400, format!("{{\"message\":\"{}\"}}", long).as_bytes()));
         assert_eq!(e["error"]["message"].as_str().unwrap().chars().count(), 2000);
+    }
+}
+
+#[cfg(test)]
+mod provider_tests {
+    use super::*;
+
+    fn tmp_home(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let d = std::env::temp_dir().join(format!("vibe-proxy-test-{}-{}-{}", tag, std::process::id(), nanos));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// XDG_CONFIG_HOME 을 홈 아래로 고정한다(opencode·goose 경로가 이것을 본다). 직렬화.
+    fn with_xdg<T>(home: &Path, f: impl FnOnce() -> T) -> T {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
+        let r = f();
+        std::env::remove_var("XDG_CONFIG_HOME");
+        r
+    }
+
+    #[test]
+    fn models_are_filtered_and_ranked() {
+        let body = br#"{"data":[{"id":"voxtral-small-latest"},{"id":"mistral-small-latest"},{"id":"mistral-embed"},
+            {"id":"mistral-medium-latest"},{"id":"mistral-large-4-0"},{"id":"codestral-latest"},{"id":"mistral-large-2512"},
+            {"id":"zai-glm-5-3"},{"id":"pixtral-large"},{"id":"mistral-small-latest"},{"id":"mistral-ocr"}]}"#;
+        assert_eq!(
+            parse_models(body),
+            ["mistral-large-2512", "mistral-large-4-0", "mistral-medium-latest", "mistral-small-latest", "codestral-latest", "zai-glm-5-3", "pixtral-large"]
+        );
+        assert!(parse_models(b"garbage").is_empty());
+    }
+
+    #[test]
+    fn toml_top_and_table() {
+        let text = "# head\nmodel = \"gpt-5.5\"\nservice_tier = \"fast\"\n\n[projects.\"/x\"]\ntrust_level = \"trusted\"\n\n[mcp_servers.a]\ncmd = \"x\"\n";
+        let out = toml_set_top(&toml_set_top(text, "model", "\"mistral-large-4-0\""), "model_provider", "\"vibe-proxy\"");
+        let out = toml_set_table(&out, "model_providers.vibe-proxy", "name = \"vibe-proxy\"\nwire_api = \"responses\"\n");
+        assert_eq!(toml_get_top(&out, "model").as_deref(), Some("mistral-large-4-0"));
+        assert_eq!(toml_get_top(&out, "model_provider").as_deref(), Some("vibe-proxy"));
+        assert_eq!(toml_get_top(&out, "service_tier").as_deref(), Some("fast"));
+        assert!(out.contains("[projects.\"/x\"]\ntrust_level = \"trusted\"\n\n[mcp_servers.a]\ncmd = \"x\"\n\n[model_providers.vibe-proxy]\nname = \"vibe-proxy\"\nwire_api = \"responses\"\n"));
+        // 주석 줄은 key 로 착각하지 않는다, model_provider 는 model 과 다르다, 테이블은 통째로 교체
+        let commented = "# model = \"old\"\nmodel_provider = \"openai\"\n";
+        let out = toml_set_top(commented, "model", "\"m\"");
+        assert!(out.starts_with("# model = \"old\"\nmodel_provider = \"openai\"\nmodel = \"m\"\n"));
+        let out = toml_set_table(&out, "model_providers.vibe-proxy", "base_url = \"http://x\"\n");
+        let out = toml_set_table(&out, "model_providers.vibe-proxy", "base_url = \"http://y\"\n");
+        assert_eq!(out.matches("[model_providers.vibe-proxy]").count(), 1);
+        assert!(out.contains("base_url = \"http://y\""));
+        assert_eq!(toml_set_top("", "model", "\"m\""), "model = \"m\"\n");
+    }
+
+    #[test]
+    fn yaml_top_and_nested() {
+        let text = "GOOSE_PROVIDER: anthropic\nGOOSE_MODE: auto\nanthropic:\n  ANTHROPIC_API_KEY: old\n";
+        let out = yaml_set_top(&yaml_set_top(text, "GOOSE_PROVIDER", "openai"), "GOOSE_MODEL", "mistral-large-4-0");
+        let out = yaml_set_nested(&yaml_set_nested(&out, "openai", "OPENAI_HOST", "http://127.0.0.1:8788/openai", true), "openai", "OPENAI_API_KEY", "k:1", true);
+        assert_eq!(yaml_get_top(&out, "GOOSE_PROVIDER").as_deref(), Some("openai"));
+        assert_eq!(yaml_get_top(&out, "GOOSE_MODEL").as_deref(), Some("mistral-large-4-0"));
+        assert_eq!(yaml_get_top(&out, "GOOSE_MODE").as_deref(), Some("auto"));
+        assert_eq!(yaml_get_nested(&out, "openai", "OPENAI_HOST").as_deref(), Some("http://127.0.0.1:8788/openai"));
+        assert_eq!(yaml_get_nested(&out, "openai", "OPENAI_API_KEY").as_deref(), Some("k:1"));
+        assert_eq!(yaml_get_nested(&out, "anthropic", "ANTHROPIC_API_KEY").as_deref(), Some("old"));
+        assert!(out.contains("OPENAI_HOST: \"http://127.0.0.1:8788/openai\"")); // ':' 가 있어 quoting
+        assert!(out.contains("OPENAI_API_KEY: \"k:1\""));
+        // 없는 부모 + create=false 는 건드리지 않는다
+        assert_eq!(yaml_set_nested("a: 1\n", "model", "x", "y", false), "a: 1\n");
+        let h = yaml_set_nested("# hermes\nmodel:\n  default: gpt-4o\n  provider: openai\n", "model", "default", "mistral-small-latest", true);
+        let h = yaml_set_nested(&h, "model", "provider", "custom", true);
+        let h = yaml_set_nested(&h, "model", "api_key", "k", true);
+        assert_eq!(h, "# hermes\nmodel:\n  default: mistral-small-latest\n  provider: custom\n  api_key: k\n");
+        assert_eq!(yaml_get_nested(&h, "model", "default").as_deref(), Some("mistral-small-latest"));
+    }
+
+    #[test]
+    fn jsonc_set_preserves_comments_and_trailing_commas() {
+        let text = "{\n  // top\n  \"$schema\": \"x\",\n  \"model\": \"zai/glm\",\n  \"mode\": { \"build\": { \"a\": 1, }, },\n  \"provider\": {\n    \"zai\": { \"models\": {}, },  /* keep */\n  },\n  \"last\": true,\n}\n";
+        let entry = "{\n    \"npm\": \"@ai-sdk/openai-compatible\",\n    \"options\": {}\n  }";
+        let out = jsonc_set(text, &["provider", "vibe-proxy"], entry).unwrap();
+        let out = jsonc_set(&out, &["model"], "\"vibe-proxy/mistral-large-4-0\"").unwrap();
+        assert_eq!(jsonc_get_string(&out, &["model"]).as_deref(), Some("vibe-proxy/mistral-large-4-0"));
+        assert_eq!(jsonc_get_string(&out, &["$schema"]).as_deref(), Some("x"));
+        assert!(out.contains("// top") && out.contains("/* keep */") && out.contains("\"a\": 1, }"));
+        assert!(out.contains("\"provider\": {\n    \"vibe-proxy\": {") && out.contains("\"zai\": { \"models\": {}, },"));
+        assert!(out.contains("\"last\": true"));
+        // 이미 있으면 교체, 주변은 그대로
+        let again = jsonc_set(&out, &["provider", "vibe-proxy"], "{\"replaced\": true}").unwrap();
+        assert_eq!(again.matches("\"vibe-proxy\"").count(), 1);
+        assert!(again.contains("\"vibe-proxy\": {\"replaced\": true}"));
+        // 중간 객체가 없으면 만들고, 객체가 아닌 중간은 거부한다
+        let fresh = jsonc_set("{\n  \"a\": 1\n}\n", &["provider", "vibe-proxy"], "{}").unwrap();
+        assert!(fresh.contains("\"provider\": {\n    \"vibe-proxy\": {},") && fresh.contains("\"a\": 1"));
+        assert!(jsonc_set("{\"model\": 3}", &["model", "x"], "1").is_none());
+        assert!(jsonc_set("[1]", &["model"], "1").is_none());
+    }
+
+    #[test]
+    fn dsh_patch_inserts_then_replaces() {
+        let text = "- id: llm-pi-ai\n  name: '@deepseek-ai/dsh-llm-pi-ai'\n  config:\n    providers:\n      zai:\n        apiKeyEnv: ZAI\n        models:\n          - id: glm\n- id: agent-default-model\n  name: '@deepseek-ai/dsh-agent-default-model'\n  config:\n    provider: zai\n    model: glm\n- id: other\n  config:\n    x: 1\n";
+        let block = "      vibe-proxy:\n        api: openai-completions\n        baseURL: http://127.0.0.1:8788/openai/v1\n";
+        let out = dsh_patch(text, block, "mistral-large-4-0").unwrap();
+        assert!(out.starts_with("- id: llm-pi-ai\n  name: '@deepseek-ai/dsh-llm-pi-ai'\n  config:\n    providers:\n      vibe-proxy:\n        api: openai-completions\n        baseURL: http://127.0.0.1:8788/openai/v1\n      zai:\n        apiKeyEnv: ZAI\n        models:\n          - id: glm\n- id: agent-default-model"));
+        assert!(out.contains("    provider: vibe-proxy\n    model: mistral-large-4-0\n- id: other\n  config:\n    x: 1\n"));
+        // 다시 적용: 블록은 하나, 모델만 바뀐다
+        let out2 = dsh_patch(&out, block, "mistral-medium-latest").unwrap();
+        assert_eq!(out2.matches("      vibe-proxy:").count(), 1);
+        assert!(out2.contains("    provider: vibe-proxy\n    model: mistral-medium-latest\n"));
+        assert!(out2.contains("      zai:\n        apiKeyEnv: ZAI"));
+        // 구조가 다르면 None(건드리지 않음)
+        assert!(dsh_patch("- id: other\n", block, "m").is_none());
+    }
+
+    fn backups(home: &Path) -> usize {
+        walk(home).into_iter().filter(|p| p.to_string_lossy().contains(".bak-vibe-proxy-")).count()
+    }
+
+    fn walk(dir: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() { out.extend(walk(&p)); } else { out.push(p); }
+            }
+        }
+        out
+    }
+
+    /// 모든 에이전트: 기존 설정(사용자 것과 같은 모양) 위에 적용 → 상태 인식 → 재적용은 백업 없음.
+    #[test]
+    fn apply_every_agent_round_trips_and_preserves_existing_config() {
+        let home = tmp_home("all");
+        let base = "http://127.0.0.1:8788";
+        let model = "mistral-large-4-0";
+        with_xdg(&home, || {
+            std::fs::create_dir_all(home.join(".claude")).unwrap();
+            std::fs::write(claude_settings(&home), "{\n  \"env\": {\n    \"ANTHROPIC_AUTH_TOKEN\": \"zai\",\n    \"ANTHROPIC_BASE_URL\": \"https://api.z.ai/api/anthropic\"\n  },\n  \"permissions\": {\"allow\": [\"WebSearch\"]},\n  \"model\": \"opus\"\n}\n").unwrap();
+            std::fs::create_dir_all(home.join(".codex")).unwrap();
+            std::fs::write(codex_config(&home), "# head\nmodel = \"gpt-5.5\"\n\n[projects.\"/x\"]\ntrust_level = \"trusted\"\n").unwrap();
+            std::fs::create_dir_all(agent_dir(&home, "opencode")).unwrap();
+            std::fs::write(opencode_config(&home), "{\n  // c\n  \"model\": \"zai/glm\",\n  \"provider\": {\n    \"zai\": { \"models\": {}, },\n  },\n}\n").unwrap();
+            std::fs::create_dir_all(agent_dir(&home, "pi")).unwrap();
+            std::fs::write(pi_models(&home), "{\"providers\": {\"nanogpt\": {\"baseUrl\": \"https://n\", \"models\": []}}}\n").unwrap();
+            std::fs::write(pi_settings(&home), "{\"theme\": \"dark\"}\n").unwrap();
+            std::fs::create_dir_all(agent_dir(&home, "goose")).unwrap();
+            std::fs::write(goose_config(&home), "GOOSE_PROVIDER: anthropic\nanthropic:\n  ANTHROPIC_API_KEY: old\n").unwrap();
+            std::fs::create_dir_all(agent_dir(&home, "hermes")).unwrap();
+            std::fs::write(hermes_config(&home), "model:\n  default: gpt-4o\n  provider: openai\n").unwrap();
+            std::fs::create_dir_all(agent_dir(&home, "openclaw")).unwrap();
+            std::fs::write(openclaw_config(&home), "{\"gateway\": {\"port\": 18789}, \"agents\": {\"defaults\": {\"model\": {\"primary\": \"zai/glm-5\"}, \"models\": {\"zai/glm-5\": {}}}}}\n").unwrap();
+            std::fs::create_dir_all(home.join(".dsh/profiles/web")).unwrap();
+            std::fs::write(home.join(".dsh/profiles/web/cordis.patch.yml"), "- id: llm-pi-ai\n  config:\n    providers:\n      zai:\n        apiKeyEnv: ZAI\n- id: agent-default-model\n  config:\n    provider: zai\n").unwrap();
+            std::fs::create_dir_all(home.join(".dsh/profiles/node_modules")).unwrap(); // 패치 없는 프로파일은 무시
+
+            for (id, name, _) in AGENTS {
+                assert!(agent_installed(&home, id), "{} not detected", id);
+                assert_eq!(agent_status(&home, id, base), None, "{} should start unset", id);
+                let written = apply_agent(&home, id, model, base, Some("k:1")).unwrap_or_else(|e| panic!("{}: {}", name, e));
+                assert!(!written.is_empty());
+                assert!(written.iter().all(|w| w.backup.is_some()), "{}: existing files get a backup", name);
+                assert_eq!(agent_status(&home, id, base).as_deref(), Some(model), "{} status", name);
+            }
+            let n = backups(&home);
+            assert!(n >= 9, "backups: {}", n);
+            // 다시 적용: 내용이 같아 백업이 늘지 않는다
+            for (id, _, _) in AGENTS {
+                let written = apply_agent(&home, id, model, base, Some("k:1")).unwrap();
+                assert!(written.iter().all(|w| w.backup.is_none()), "{} idempotent", id);
+            }
+            assert_eq!(backups(&home), n);
+
+            // 기존 내용 보존 확인
+            let c: Value = serde_json::from_slice(&std::fs::read(claude_settings(&home)).unwrap()).unwrap();
+            assert_eq!(c["permissions"]["allow"][0], "WebSearch");
+            assert_eq!(c["env"]["ANTHROPIC_AUTH_TOKEN"], "k:1"); // z.ai 토큰이 우선되지 않게 바꿔치움
+            assert_eq!(c["env"]["ANTHROPIC_API_KEY"], "k:1");
+            assert_eq!(c["env"]["ANTHROPIC_BASE_URL"], "http://127.0.0.1:8788/claude");
+            assert_eq!(c["model"], model);
+            let codex = std::fs::read_to_string(codex_config(&home)).unwrap();
+            assert!(codex.starts_with("# head\nmodel = \"mistral-large-4-0\"\n\nmodel_provider = \"vibe-proxy\"\n[projects.\"/x\"]"));
+            assert!(codex.contains("[model_providers.vibe-proxy]\nname = \"vibe-proxy (Mistral Vibe)\"\nbase_url = \"http://127.0.0.1:8788/codex/v1\"\nwire_api = \"responses\"\n"));
+            let oc = std::fs::read_to_string(opencode_config(&home)).unwrap();
+            assert!(oc.contains("// c") && oc.contains("\"zai\": { \"models\": {}, },"));
+            assert_eq!(jsonc_get_string(&oc, &["provider", "vibe-proxy", "options", "baseURL"]).as_deref(), Some("http://127.0.0.1:8788/openai/v1"));
+            let pm: Value = serde_json::from_slice(&std::fs::read(pi_models(&home)).unwrap()).unwrap();
+            assert!(pm["providers"]["nanogpt"]["baseUrl"] == "https://n");
+            assert_eq!(pm["providers"]["vibe-proxy"]["baseUrl"], "http://127.0.0.1:8788/openai/v1");
+            let ps: Value = serde_json::from_slice(&std::fs::read(pi_settings(&home)).unwrap()).unwrap();
+            assert_eq!(ps["theme"], "dark");
+            assert_eq!((ps["defaultProvider"].as_str().unwrap(), ps["defaultModel"].as_str().unwrap()), ("vibe-proxy", model));
+            let goose = std::fs::read_to_string(goose_config(&home)).unwrap();
+            assert_eq!(yaml_get_nested(&goose, "anthropic", "ANTHROPIC_API_KEY").as_deref(), Some("old"));
+            assert_eq!(yaml_get_nested(&goose, "openai", "OPENAI_HOST").as_deref(), Some("http://127.0.0.1:8788/openai"));
+            let oc_json: Value = serde_json::from_slice(&std::fs::read(openclaw_config(&home)).unwrap()).unwrap();
+            assert_eq!(oc_json["gateway"]["port"], 18789);
+            assert_eq!(oc_json["agents"]["defaults"]["model"]["primary"], "vibe-proxy/mistral-large-4-0");
+            assert_eq!(oc_json["agents"]["defaults"]["models"]["vibe-proxy/mistral-large-4-0"], json!({}));
+            assert!(oc_json["agents"]["defaults"]["models"]["zai/glm-5"].is_object());
+            let patch = std::fs::read_to_string(home.join(".dsh/profiles/web/cordis.patch.yml")).unwrap();
+            assert!(patch.contains("      vibe-proxy:\n") && patch.contains("      zai:\n        apiKeyEnv: ZAI"));
+            assert!(patch.contains("    provider: vibe-proxy\n") && patch.contains("    model: mistral-large-4-0\n"));
+            std::fs::remove_dir_all(&home).ok();
+        });
+    }
+
+    #[test]
+    fn apply_creates_missing_configs_and_requires_key_only_where_needed() {
+        let home = tmp_home("fresh");
+        let base = "http://127.0.0.1:8788";
+        with_xdg(&home, || {
+            for (id, _, _) in AGENTS {
+                assert!(!agent_installed(&home, id) || on_path(id));
+                let err = apply_agent(&home, id, "mistral-small-latest", base, None).err();
+                match *id {
+                    // 이 쪽은 설정에 키가 없어도 인증 헤더 없이 보내고 프록시가 저장된 키를 넣는다
+                    "codex" | "opencode" | "openclaw" => assert!(err.is_none(), "{}: {:?}", id, err),
+                    // DSH 는 llm-pi-ai 패치가 있는 프로파일이 있어야 한다
+                    "dsh" => assert!(err.unwrap().to_string().contains("no DSH profile")),
+                    // 이 쪽은 키 없이는 아예 실행되지 않는다(Claude Code 로그인·pi /login 등)
+                    _ => assert!(err.is_some(), "{} must require a key", id),
+                }
+            }
+            apply_agent(&home, "codex", "mistral-small-latest", base, None).unwrap();
+            assert_eq!(toml_get_top(&std::fs::read_to_string(codex_config(&home)).unwrap(), "model_provider").as_deref(), Some("vibe-proxy"));
+            apply_agent(&home, "opencode", "mistral-small-latest", base, None).unwrap(); // 키 없어도 됨(프록시가 넣음)
+            let oc = std::fs::read_to_string(opencode_config(&home)).unwrap();
+            assert!(oc.contains("\"vibe-proxy/mistral-small-latest\"") && !oc.contains("apiKey"));
+            // dsh: llm-pi-ai 패치가 있는 프로파일이 없으면 안내 메시지
+            let e = apply_agent(&home, "dsh", "m", base, None).err().unwrap();
+            assert!(e.to_string().contains("no DSH profile"));
+            std::fs::create_dir_all(home.join(".dsh/profiles/tui")).unwrap();
+            std::fs::write(home.join(".dsh/profiles/tui/cordis.patch.yml"), "- id: llm-pi-ai\n  config:\n    providers: {}\n- id: agent-default-model\n  config:\n    provider: x\n    model: y\n").unwrap();
+            apply_agent(&home, "dsh", "mistral-small-latest", base, None).unwrap();
+            assert_eq!(agent_status(&home, "dsh", base).as_deref(), Some("mistral-small-latest"));
+            assert!(apply_agent(&home, "nope", "m", base, None).is_err());
+            std::fs::remove_dir_all(&home).ok();
+        });
+    }
+
+    #[test]
+    fn codex_prepare_body_filters_and_injects() {
+        let body = br#"{"model":"m","stream":true,"tools":[{"type":"function","name":"exec"},{"type":"web_search"},{"type":"namespace","name":"g","tools":[]}],"tool_choice":"auto","parallel_tool_calls":true,"reasoning":{"effort":"xhigh","summary":"auto"},"store":false,"include":["reasoning.encrypted_content"],"metadata":{"a":1}}"#;
+        let out: Value = serde_json::from_slice(&codex_prepare_body(body).unwrap()).unwrap();
+        assert_eq!(out["tools"], json!([{"type":"function","name":"exec"}]));
+        assert_eq!(out["reasoning"], json!({"summary":"auto"}));
+        assert_eq!(out["metadata"], json!({"a":1,"call_source":"vibe_code"}));
+        assert_eq!(out["store"], false);
+        assert_eq!(out["include"], json!(["reasoning.encrypted_content"]));
+        let only_builtin = br#"{"model":"m","tools":[{"type":"web_search"}],"tool_choice":"auto","reasoning":{"effort":"low"}}"#;
+        let out: Value = serde_json::from_slice(&codex_prepare_body(only_builtin).unwrap()).unwrap();
+        assert!(out.get("tools").is_none() && out.get("tool_choice").is_none() && out.get("reasoning").is_none());
+        assert!(codex_prepare_body(b"[1]").is_none());
+    }
+
+    #[test]
+    fn keys_clipping_and_window() {
+        assert_eq!(parse_key(b"\x1b[B"), (3, Key::Down));
+        assert_eq!(parse_key(b"\x1b[A\x1b[B"), (3, Key::Up));
+        assert_eq!(parse_key(b"\x1b[5~"), (4, Key::Up));
+        assert_eq!(parse_key(b"\x1b"), (1, Key::Back));
+        assert_eq!(parse_key(b"\r"), (1, Key::Enter));
+        assert_eq!(parse_key(b"\x03"), (1, Key::Quit));
+        assert_eq!(parse_key(b"\x7f"), (1, Key::Backspace));
+        assert_eq!(parse_key(b"q"), (1, Key::Char('q')));
+        assert_eq!(parse_key("한".as_bytes()), (3, Key::Char('한')));
+        assert_eq!(parse_key(&[0xff]), (1, Key::Other));
+        assert_eq!(window_start(0, 30), 0);
+        assert_eq!(window_start(6, 30), 0);
+        assert_eq!(window_start(20, 30), 14);
+        assert_eq!(window_start(29, 30), 18);
+        assert_eq!(window_start(3, 5), 0);
+        assert_eq!(clip_line("abcdef", 3), "abc");
+        assert_eq!(clip_line("가나다라", 5), "가나"); // 넓은 글자 2 칸
+        assert_eq!(clip_line("ok", 100), "ok");
+        assert_eq!(timestamp().len(), 16);
+        assert!(timestamp().ends_with('Z'));
     }
 }
