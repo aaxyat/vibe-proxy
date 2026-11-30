@@ -27,6 +27,8 @@
 //! 모델별 reasoning_effort 집합은 지원하지 않는 값을 보내면 400 메시지에 알려 주는 것을
 //! 이용해 한 번씩 프로브해 ~/.config/vibe-proxy/models.json 에 캐시하고, /codex·/claude
 //! 라우트가 그 캐시로 effort 를 맞춘다(추론 전 검증이라 토큰이 들지 않는다).
+//! 적용할 때 에이전트별 "바꾸기 전 선택 값"을 agents.json 에 기록해 뒀다가 `vibe-proxy off`
+//! (또는 `provider restore`) 는 그 키들만 원래대로 되돌리고 `on` 은 다시 적용한다.
 //!
 //! 설계(메모리 최적화): std 동기 소켓 + rustls + serde_json. 비동기 런타임 없음.
 //! 스레드-per-접속(스택 256KB), 업스트림은 요청마다 새 연결, 응답은 청크 스트리밍.
@@ -37,7 +39,7 @@
 //!   vibe-proxy install [--host H] [--port P]
 //!                                          systemd user 서비스로 설치+시작
 //!   vibe-proxy update                       GitHub latest 릴리스로 자기 자신 교체
-//!   vibe-proxy on / off / state            서비스 켜기·끄기·종합 상태
+//! //!   vibe-proxy on / off / state            서비스 켜기·끄기·종합 상태(off 는 에이전트 설정도 원래대로)
 //!   vibe-proxy login [--key KEY]           Vibe API 키 저장(클라이언트가 키를
 //!                                          안 보낼 때 프록시가 대신 넣음)
 //!   vibe-proxy provider [list|<agent> <model>]
@@ -166,11 +168,12 @@ fn print_usage() {
   vibe-proxy install    install and start the systemd service (safe to re-run)
   vibe-proxy update     update to the latest release and restart the service
   vibe-proxy state      show version, service, memory, listener, key
-  vibe-proxy on         start the service
-  vibe-proxy off        stop the service
+  vibe-proxy on         start the service and switch paused agents back to vibe-proxy
+  vibe-proxy off        stop the service and restore the agents it configured (on undoes it)
   vibe-proxy login      store your Mistral Vibe API key
   vibe-proxy provider   pick an installed agent (Claude Code, Codex, OpenCode, pi, …)
                         and a Mistral model; writes the agent's config for you
+                        provider restore [agent]  put it back on its old provider
   vibe-proxy uninstall  remove the service (keeps your key)
   vibe-proxy purge      remove everything: service, key, config, binary
 
@@ -331,7 +334,19 @@ fn cmd_install(args: &[String]) {
 }
 
 /// 서비스만 제거(키·바이너리 유지).
+/// 되돌린/다시 적용한 에이전트 결과를 한 줄씩 찍는다.
+fn print_agent_changes(results: &[(String, String, std::io::Result<usize>)], verb: &str) {
+    for (id, model, res) in results {
+        match res {
+            Ok(_) => println!("  {} {} ({})", verb, agent_name(id), model),
+            Err(e) => eprintln!("  ✗ {}: {}", agent_name(id), e),
+        }
+    }
+}
+
 fn cmd_uninstall() {
+    // 서비스가 사라지면 에이전트들이 프록시를 못 찾으니 vibe-proxy 가 바꿔 둔 것부터 되돌린다
+    print_agent_changes(&restore_agents(&home_dir(), None), "restored");
     let _ = systemctl(&["--user", "disable", "--now", SERVICE_NAME]);
     let _ = systemctl(&["--user", "daemon-reload"]);
     let _ = std::fs::remove_file(unit_path());
@@ -340,6 +355,7 @@ fn cmd_uninstall() {
 
 /// 전부 제거: 서비스·키·설정·바이너리.
 fn cmd_purge() {
+    print_agent_changes(&restore_agents(&home_dir(), None), "restored");
     let _ = systemctl(&["--user", "disable", "--now", SERVICE_NAME]);
     let _ = systemctl(&["--user", "daemon-reload"]);
     let _ = std::fs::remove_file(unit_path());
@@ -353,19 +369,34 @@ fn cmd_purge() {
     }
 }
 
+/// 켜기: 서비스 시작 + 꺼 둔(off·restore) 에이전트를 다시 vibe-proxy 로.
 fn cmd_on() {
     match systemctl(&["--user", "start", SERVICE_NAME]) {
         Some(o) if o.status.success() => println!("✓ vibe-proxy on"),
         Some(o) => eprintln!("failed: {}", String::from_utf8_lossy(&o.stderr).trim()),
         None => eprintln!("systemctl not available — is vibe-proxy installed? (vibe-proxy install)"),
     }
+    let base = provider_base_url(&[]);
+    let results = reapply_paused(&home_dir(), &base, load_key().as_deref());
+    if !results.is_empty() {
+        println!("agents switched back to vibe-proxy:");
+        print_agent_changes(&results, "→");
+    }
 }
 
+/// 끄기: 서비스 정지 + vibe-proxy 가 설정한 에이전트를 원래 provider 로 되돌린다.
+/// (`vibe-proxy on` 이 다시 적용한다)
 fn cmd_off() {
     match systemctl(&["--user", "stop", SERVICE_NAME]) {
         Some(o) if o.status.success() => println!("✓ vibe-proxy off"),
         Some(o) => eprintln!("failed: {}", String::from_utf8_lossy(&o.stderr).trim()),
         None => eprintln!("systemctl not available — is vibe-proxy installed? (vibe-proxy install)"),
+    }
+    let results = restore_agents(&home_dir(), None);
+    if !results.is_empty() {
+        println!("agents back on their own providers:");
+        print_agent_changes(&results, "restored");
+        println!("  (`vibe-proxy on` switches them back)");
     }
 }
 
@@ -443,6 +474,9 @@ fn cmd_state() {
         "upstream : {}",
         std::env::var("VIBE_PROXY_UPSTREAM").unwrap_or_else(|_| "https://api.mistral.ai".into())
     );
+    if let Some(a) = agents_summary(&home_dir()) {
+        println!("agents   : {}", a);
+    }
     println!("binary   : {}", binary_path().display());
     println!("unit     : {}", unit_path().display());
     println!("key file : {}", key_file_path().display());
@@ -961,7 +995,14 @@ fn write_text_backup(path: &Path, text: &str) -> std::io::Result<Written> {
     if path.exists() {
         let old = std::fs::read(path)?;
         if old != text.as_bytes() {
-            let b = PathBuf::from(format!("{}.bak-vibe-proxy-{}", path.display(), timestamp()));
+            // 같은 초에 두 번 바꾸면 이름이 겹쳐 원본 백업을 덮어쓴다 — 번호를 붙여 피한다
+            let stem = format!("{}.bak-vibe-proxy-{}", path.display(), timestamp());
+            let mut b = PathBuf::from(&stem);
+            let mut n = 1;
+            while b.exists() {
+                b = PathBuf::from(format!("{}-{}", stem, n));
+                n += 1;
+            }
             std::fs::copy(path, &b)?;
             backup = Some(b);
         }
@@ -1015,6 +1056,7 @@ fn read_trimmed(path: &Path) -> String {
 /// 객체 멤버 하나의 위치: key 시작, 값 시작·끝.
 struct Member {
     key: String,
+    key_start: usize,
     value_start: usize,
     value_end: usize,
 }
@@ -1131,7 +1173,7 @@ impl<'a> Js<'a> {
             self.skip_ws();
             let value_start = self.i;
             let value_end = self.value_end();
-            out.push(Member { key, value_start, value_end });
+            out.push(Member { key, key_start: ks, value_start, value_end });
             self.skip_ws();
             match self.s.get(self.i) {
                 Some(b',') => self.i += 1,
@@ -1201,6 +1243,55 @@ fn jsonc_set(text: &str, path: &[&str], new_value: &str) -> Option<String> {
     Some(s)
 }
 
+/// path 위치의 멤버를(키·값·쉼표까지) 지운다. 없으면 None.
+fn jsonc_remove(text: &str, path: &[&str]) -> Option<String> {
+    let mut s = text.to_string();
+    let mut open = jsonc_root(&s)?;
+    for key in &path[..path.len() - 1] {
+        let m = Js::new(&s).members(open)?.into_iter().find(|m| m.key == *key)?;
+        if s.as_bytes()[m.value_start] != b'{' {
+            return None;
+        }
+        open = m.value_start;
+    }
+    let m = Js::new(&s).members(open)?.into_iter().find(|m| m.key == path[path.len() - 1])?;
+    let bytes = s.as_bytes();
+    let mut end = m.value_end;
+    // 줄 앞의 들여쓰기와 바로 앞 줄바꿈까지 지워 빈 줄이 남지 않게 한다
+    let mut start = m.key_start;
+    while start > open + 1 && (bytes[start - 1] == b' ' || bytes[start - 1] == b'\t') {
+        start -= 1;
+    }
+    if start > open + 1 && bytes[start - 1] == b'\n' {
+        start -= 1;
+    }
+    let mut rest = Js::new(&s);
+    rest.i = end;
+    rest.skip_ws();
+    if bytes.get(rest.i) == Some(&b',') {
+        end = rest.i + 1; // 뒤쪽 쉼표까지
+    } else {
+        // 마지막 멤버: 앞쪽 쉼표를 지운다(공백·주석 건너뛰기)
+        while start > open + 1 {
+            let b = bytes[start - 1];
+            if b.is_ascii_whitespace() {
+                start -= 1;
+            } else if bytes[..start].ends_with(b"*/") {
+                start = s[..start - 2].rfind("/*")?;
+            } else if b == b',' {
+                start -= 1;
+                break;
+            } else {
+                break;
+            }
+        }
+        s.replace_range(start..end, "");
+        return Some(s);
+    }
+    s.replace_range(start..end, "");
+    Some(s)
+}
+
 // ---- TOML 최소 편집 — codex config.toml 용 --------------------------------------
 
 /// `key = …` 줄의 key(테이블 헤더·주석·빈 줄은 None).
@@ -1240,6 +1331,16 @@ fn toml_get_top(text: &str, key: &str) -> Option<String> {
         .take_while(|l| !l.trim_start().starts_with('['))
         .find(|l| toml_line_key(l) == Some(key))
         .map(|l| l.split_once('=').unwrap().1.trim().trim_matches('"').to_string())
+}
+
+/// 최상위 `key = …` 줄을 지운다(첫 [table] 앞에서만 찾는다).
+fn toml_remove_top(text: &str, key: &str) -> String {
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let limit = toml_first_table(&lines);
+    if let Some(i) = (0..limit).find(|&i| toml_line_key(&lines[i]) == Some(key)) {
+        lines.remove(i);
+    }
+    join_lines(&lines)
 }
 
 /// `[header]` 테이블을 통째로 바꾸거나 없으면 끝에 추가한다.
@@ -1341,6 +1442,29 @@ fn yaml_set_nested(text: &str, parent: &str, key: &str, value: &str, create: boo
     join_lines(&lines)
 }
 
+/// 최상위 `key: value` 줄을 지운다.
+fn yaml_remove_top(text: &str, key: &str) -> String {
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    if let Some(i) = lines.iter().position(|l| yaml_key(l) == Some(key) && yaml_indent(l) == 0) {
+        lines.remove(i);
+    }
+    join_lines(&lines)
+}
+
+/// `parent:` 블록 안의 `key:` 줄을 지운다.
+fn yaml_remove_nested(text: &str, parent: &str, key: &str) -> String {
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    if let Some(start) = lines.iter().position(|l| yaml_key(l) == Some(parent) && yaml_indent(l) == 0) {
+        let end = (start + 1..lines.len())
+            .find(|&i| !lines[i].trim().is_empty() && yaml_indent(&lines[i]) == 0)
+            .unwrap_or(lines.len());
+        if let Some(i) = (start + 1..end).find(|&i| yaml_key(&lines[i]) == Some(key)) {
+            lines.remove(i);
+        }
+    }
+    join_lines(&lines)
+}
+
 fn yaml_get_top(text: &str, key: &str) -> Option<String> {
     text.lines()
         .find(|l| yaml_key(l) == Some(key) && yaml_indent(l) == 0)
@@ -1400,21 +1524,7 @@ fn dsh_patch(text: &str, provider_block: &str, model: &str, effort: Option<&str>
             lines.splice(prov + 1..prov + 1, block);
         }
     }
-    let (s, e) = entry_span(&lines, "agent-default-model")?;
-    let mut pairs: Vec<(&str, String)> = vec![("provider", "vibe-proxy".to_string()), ("model", model.to_string())];
-    if let Some(l) = effort {
-        pairs.push(("reasoningEffort", l.to_string()));
-    }
-    for (k, v) in pairs {
-        match (s..e).find(|i| lines[*i].starts_with(&format!("    {}:", k))) {
-            Some(i) => lines[i] = format!("    {}: {}", k, v),
-            None => {
-                let cfg = (s..e).position(|i| lines[i] == "  config:")?;
-                lines.insert(s + cfg + 1, format!("    {}: {}", k, v));
-            }
-        }
-    }
-    Some(join_lines(&lines))
+    dsh_set_default(&join_lines(&lines), Some("vibe-proxy"), Some(model), effort)
 }
 
 // ---- 에이전트별 적용·상태 ----------------------------------------------------------
@@ -1683,6 +1793,460 @@ fn agent_status(home: &Path, id: &str, _base: &str) -> Option<String> {
     }
 }
 
+
+// ---- 적용 기록·되돌리기 ------------------------------------------------------------------
+//
+// vibe-proxy provider 가 에이전트를 바꿀 때 "원래 무엇을 쓰고 있었나"를 키 단위로
+// 적어 둔다(~/.config/vibe-proxy/agents.json). `vibe-proxy off`(또는 `provider restore`)는
+// 그 키들만 원래 값으로 되돌리고, `vibe-proxy on`은 다시 적용한다. 파일 통째 복원이
+// 아니라 키 단위라서, 그 사이 에이전트가 settings 에 다른 걸 추가해도 안전하다.
+// 프로바이더 항목(OpenCode provider·pi models·Codex 테이블 등)은 남겨 둔다 — 해롭지
+// 않고 `on` 이 즉시 복귀한다.
+
+/// 에이전트 하나의 기록.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct AgentRecord {
+    model: String,
+    level: Option<String>,
+    base: String,
+    /// 지금 적용돼 있나(off·restore 로 되돌리면 false)
+    applied: bool,
+    /// 처음 바꾸기 전의 선택 키 값. Null = 원래 없던 키. dsh 는 파일 경로 → {provider, model, reasoningEffort}.
+    previous: Map<String, Value>,
+}
+
+fn agents_state_path() -> PathBuf {
+    config_dir().join("agents.json")
+}
+
+fn load_agents_state() -> Map<String, Value> {
+    serde_json::from_str::<Value>(&std::fs::read_to_string(agents_state_path()).unwrap_or_default())
+        .ok()
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
+
+fn save_agents_state(state: &Map<String, Value>) {
+    let mut text = serde_json::to_string_pretty(state).unwrap_or_default();
+    text.push('\n');
+    // 원래 provider 의 토큰이 들어 있으므로 키 파일처럼 600 으로
+    let _ = write_private(&agents_state_path(), text.as_bytes());
+}
+
+/// 0600 으로 만들어 쓴다(키·토큰이 들어가는 파일용).
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+impl AgentRecord {
+    fn to_json(&self) -> Value {
+        json!({ "model": self.model, "level": self.level, "base": self.base, "applied": self.applied, "previous": Value::Object(self.previous.clone()) })
+    }
+
+    fn from_json(v: &Value) -> Option<AgentRecord> {
+        Some(AgentRecord {
+            model: vstr(v, "model")?.to_string(),
+            level: vstr(v, "level").map(str::to_string),
+            base: vstr(v, "base").unwrap_or("").to_string(),
+            applied: v.get("applied").and_then(Value::as_bool).unwrap_or(true),
+            previous: v.get("previous").and_then(Value::as_object).cloned().unwrap_or_default(),
+        })
+    }
+}
+
+fn record_in(state: &Map<String, Value>, id: &str) -> Option<AgentRecord> {
+    state.get(id).and_then(AgentRecord::from_json)
+}
+
+/// 되돌릴 "지금 뭘 쓰는가" 키(dsh 제외 — 프로파일마다 하나).
+fn selection_keys(id: &str) -> &'static [&'static str] {
+    match id {
+        "claude" => &["model", "env.ANTHROPIC_BASE_URL", "env.ANTHROPIC_API_KEY", "env.ANTHROPIC_AUTH_TOKEN", "env.ANTHROPIC_MODEL"],
+        "codex" => &["model", "model_provider", "model_reasoning_effort"],
+        "opencode" => &["model"],
+        "pi" => &["defaultProvider", "defaultModel"],
+        "goose" => &["GOOSE_PROVIDER", "GOOSE_MODEL"],
+        "hermes" => &["model.default", "model.provider", "model.base_url", "model.api_key"],
+        "openclaw" => &["agents.defaults.model.primary"],
+        _ => &[],
+    }
+}
+
+// ---- JSON 점 표기 경로 --------------------------------------------------------------------
+
+fn json_get_path<'a>(obj: &'a Map<String, Value>, path: &str) -> Option<&'a Value> {
+    let mut cur: &Value = obj.get(path.split('.').next()?)?;
+    for seg in path.split('.').skip(1) {
+        cur = cur.get(seg)?;
+    }
+    Some(cur)
+}
+
+fn json_set_path(obj: &mut Map<String, Value>, path: &str, v: Value) {
+    let mut segs = path.split('.');
+    let first = segs.next().unwrap_or("").to_string();
+    if segs.next().is_none() {
+        obj.insert(first, v);
+        return;
+    }
+    let rest: Vec<&str> = path.split('.').skip(1).collect();
+    let node = obj.entry(first).or_insert_with(|| Value::Object(Map::new()));
+    if !node.is_object() {
+        *node = Value::Object(Map::new());
+    }
+    let mut cur = node.as_object_mut().unwrap();
+    for (i, seg) in rest.iter().enumerate() {
+        if i + 1 == rest.len() {
+            cur.insert(seg.to_string(), v);
+            return;
+        }
+        let node = cur.entry(seg.to_string()).or_insert_with(|| Value::Object(Map::new()));
+        if !node.is_object() {
+            *node = Value::Object(Map::new());
+        }
+        cur = node.as_object_mut().unwrap();
+    }
+}
+
+fn json_remove_path(obj: &mut Map<String, Value>, path: &str) -> Option<Value> {
+    let mut segs = path.split('.');
+    let first = segs.next()?.to_string();
+    if segs.next().is_none() {
+        return obj.remove(&first);
+    }
+    let rest: Vec<&str> = path.split('.').skip(1).collect();
+    let node = obj.get_mut(&first)?.as_object_mut()?;
+    let mut cur = node;
+    for (i, seg) in rest.iter().enumerate() {
+        if i + 1 == rest.len() {
+            return cur.remove(*seg);
+        }
+        cur = cur.get_mut(*seg)?.as_object_mut()?;
+    }
+    None
+}
+
+/// DSH agent-default-model 엔트리의 현재 provider/model/reasoningEffort.
+fn dsh_default_model(lines: &[String]) -> Option<Map<String, Value>> {
+    let (s, e) = entry_span(lines, "agent-default-model")?;
+    let get = |k: &str| (s..e).find(|&i| lines[i].starts_with(&format!("    {}:", k))).map(|i| yaml_unquote(lines[i].split_once(':').unwrap().1));
+    let mut m = Map::new();
+    m.insert("provider".into(), get("provider").map(Value::String).unwrap_or(Value::Null));
+    m.insert("model".into(), get("model").map(Value::String).unwrap_or(Value::Null));
+    m.insert("reasoningEffort".into(), get("reasoningEffort").map(Value::String).unwrap_or(Value::Null));
+    Some(m)
+}
+
+/// agent-default-model 의 provider/model/reasoningEffort 를 주어진 값으로(None 이면 그 줄 제거).
+fn dsh_set_default(text: &str, provider: Option<&str>, model: Option<&str>, effort: Option<&str>) -> Option<String> {
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let (s, e) = entry_span(&lines, "agent-default-model")?;
+    for (k, v) in [("provider", provider), ("model", model), ("reasoningEffort", effort)] {
+        match (s..e).find(|i| lines[*i].starts_with(&format!("    {}:", k))) {
+            Some(i) => match v {
+                Some(v) => lines[i] = format!("    {}: {}", k, v),
+                None => {
+                    lines.remove(i);
+                }
+            },
+            None => {
+                if let Some(v) = v {
+                    let cfg = (s..e).position(|i| lines[i] == "  config:")?;
+                    lines.insert(s + cfg + 1, format!("    {}: {}", k, v));
+                }
+            }
+        }
+    }
+    Some(join_lines(&lines))
+}
+
+/// 파일 하나에서 에이전트의 선택 키 값을 읽어 out 에 채운다(파일은 에이전트별 고정).
+fn selection_from(id: &str, file: &Path, content: &str, out: &mut Map<String, Value>) {
+    let name = file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    match id {
+        "claude" | "openclaw" | "pi" => {
+            if id == "pi" && name != "settings.json" {
+                return;
+            }
+            // 파일이 없거나 깨졌으면 모든 키를 "원래 없음"으로 — restore 때 지우게 한다
+            let parsed = serde_json::from_str::<Value>(content).ok().and_then(|v| v.as_object().cloned());
+            for k in selection_keys(id) {
+                let v = parsed.as_ref().and_then(|obj| json_get_path(obj, k)).cloned().unwrap_or(Value::Null);
+                out.insert(k.to_string(), v);
+            }
+        }
+        "codex" => {
+            for k in selection_keys(id) {
+                out.insert(k.to_string(), toml_get_top(content, k).map(Value::String).unwrap_or(Value::Null));
+            }
+        }
+        "opencode" => {
+            for k in selection_keys(id) {
+                out.insert(k.to_string(), jsonc_get_string(content, &[k]).map(Value::String).unwrap_or(Value::Null));
+            }
+        }
+        "goose" => {
+            for k in selection_keys(id) {
+                out.insert(k.to_string(), yaml_get_top(content, k).map(Value::String).unwrap_or(Value::Null));
+            }
+        }
+        "hermes" => {
+            for k in selection_keys(id) {
+                let (_, sub) = k.split_once('.').unwrap();
+                out.insert(k.to_string(), yaml_get_nested(content, "model", sub).map(Value::String).unwrap_or(Value::Null));
+            }
+        }
+        "dsh" => {
+            let lines: Vec<String> = content.lines().map(str::to_string).collect();
+            if let Some(m) = dsh_default_model(&lines) {
+                out.insert(file.display().to_string(), Value::Object(m));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 그 선택 값들이 이미 vibe-proxy 를 가리키고 있나(기록 없이 적용된 옛 상태).
+fn selection_is_ours(id: &str, out: &Map<String, Value>) -> bool {
+    let s = |k: &str| vstr(out.get(k).unwrap_or(&Value::Null), "x").map(str::to_string).or_else(|| out.get(k).and_then(Value::as_str).map(str::to_string));
+    match id {
+        "claude" => s("env.ANTHROPIC_BASE_URL").map(|u| u.trim_end_matches('/').ends_with("/claude")).unwrap_or(false),
+        "codex" => s("model_provider").as_deref() == Some("vibe-proxy"),
+        "opencode" => s("model").map(|m| m.starts_with("vibe-proxy/")).unwrap_or(false),
+        "pi" => s("defaultProvider").as_deref() == Some("vibe-proxy"),
+        "goose" => s("GOOSE_PROVIDER").as_deref() == Some("openai"),
+        "hermes" => s("model.base_url").map(|u| u.contains("/openai/v1")).unwrap_or(false),
+        "openclaw" => s("agents.defaults.model.primary").map(|m| m.starts_with("vibe-proxy/")).unwrap_or(false),
+        "dsh" => out.values().next().and_then(|v| vstr(v, "provider")) == Some("vibe-proxy"),
+        _ => false,
+    }
+}
+
+/// 파일의 가장 오래된 vibe-proxy 백업(타임스탬프 문자열이라 사전순 = 시간순).
+fn oldest_backup(path: &Path) -> Option<PathBuf> {
+    let dir = path.parent()?;
+    let prefix = format!("{}.bak-vibe-proxy-", path.file_name()?.to_string_lossy());
+    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().map(|n| n.to_string_lossy().starts_with(&prefix)).unwrap_or(false))
+        .collect();
+    found.sort();
+    found.into_iter().next()
+}
+
+/// 바꾸기 전의 선택 키 값들을 모은다. 이미 vibe-proxy 를 가리키고 있으면(기록 없이
+/// 적용된 옛 상태) 가장 오래된 백업 파일에서 원래 값을 찾는다.
+fn capture_previous(home: &Path, id: &str) -> Map<String, Value> {
+    let files = agent_config_files(home, id);
+    let mut out = Map::new();
+    for f in &files {
+        selection_from(id, f, &read_trimmed(f), &mut out);
+    }
+    if !selection_is_ours(id, &out) {
+        return out;
+    }
+    let mut old = Map::new();
+    for f in &files {
+        if let Some(b) = oldest_backup(f) {
+            selection_from(id, f, &read_trimmed(&b), &mut old);
+        }
+    }
+    if !old.is_empty() && !selection_is_ours(id, &old) {
+        old
+    } else {
+        out
+    }
+}
+
+/// 선택 키들을 기록된 원래 값으로 되돌린다. 기록이 없으면 아무것도 안 한다.
+fn restore_agent(home: &Path, id: &str, previous: &Map<String, Value>) -> std::io::Result<Vec<Written>> {
+    let str_of = |v: &Value| if v.is_null() { None } else { v.as_str().map(str::to_string) };
+    let mut out = Vec::new();
+    match id {
+        "claude" => {
+            let mut obj = read_json_object(&claude_settings(home))?;
+            for (k, v) in previous {
+                match str_of(v) {
+                    Some(s) => json_set_path(&mut obj, k, Value::String(s)),
+                    None => {
+                        json_remove_path(&mut obj, k);
+                    }
+                }
+            }
+            out.push(write_json_backup(&claude_settings(home), &obj)?);
+        }
+        "pi" => {
+            let mut obj = read_json_object(&pi_settings(home))?;
+            for (k, v) in previous {
+                match str_of(v) {
+                    Some(s) => {
+                        obj.insert(k.clone(), Value::String(s));
+                    }
+                    None => {
+                        obj.remove(k);
+                    }
+                }
+            }
+            out.push(write_json_backup(&pi_settings(home), &obj)?);
+        }
+        "openclaw" => {
+            let mut obj = read_json_object(&openclaw_config(home))?;
+            for (k, v) in previous {
+                match str_of(v) {
+                    Some(s) => json_set_path(&mut obj, k, Value::String(s)),
+                    None => {
+                        json_remove_path(&mut obj, k);
+                    }
+                }
+            }
+            out.push(write_json_backup(&openclaw_config(home), &obj)?);
+        }
+        "codex" => {
+            let mut text = read_trimmed(&codex_config(home));
+            for (k, v) in previous {
+                text = match str_of(v) {
+                    Some(s) => toml_set_top(&text, k, &format!("\"{}\"", s)),
+                    None => toml_remove_top(&text, k),
+                };
+            }
+            out.push(write_text_backup(&codex_config(home), &text)?);
+        }
+        "opencode" => {
+            let path = opencode_config(home);
+            let mut text = read_trimmed(&path);
+            for (k, v) in previous {
+                text = match str_of(v) {
+                    Some(s) => jsonc_set(&text, &[k], &format!("\"{}\"", s)).ok_or_else(|| invalid(format!("{} is not a JSON object", path.display())))?,
+                    None => jsonc_remove(&text, &[k]).unwrap_or(text),
+                };
+            }
+            out.push(write_text_backup(&path, &text)?);
+        }
+        "goose" => {
+            let mut text = read_trimmed(&goose_config(home));
+            for (k, v) in previous {
+                text = match str_of(v) {
+                    Some(s) => yaml_set_top(&text, k, &s),
+                    None => yaml_remove_top(&text, k),
+                };
+            }
+            out.push(write_text_backup(&goose_config(home), &text)?);
+        }
+        "hermes" => {
+            let mut text = read_trimmed(&hermes_config(home));
+            for (k, v) in previous {
+                let (_, sub) = k.split_once('.').unwrap();
+                text = match str_of(v) {
+                    Some(s) => yaml_set_nested(&text, "model", sub, &s, true),
+                    None => yaml_remove_nested(&text, "model", sub),
+                };
+            }
+            out.push(write_text_backup(&hermes_config(home), &text)?);
+        }
+        "dsh" => {
+            for (path, v) in previous {
+                let p = PathBuf::from(path);
+                if !p.exists() {
+                    continue;
+                }
+                let text = read_trimmed(&p);
+                let get = |k: &str| v.get(k).and_then(Value::as_str);
+                let text = dsh_set_default(&text, get("provider"), get("model"), get("reasoningEffort"))
+                    .ok_or_else(|| invalid(format!("unexpected layout in {}", p.display())))?;
+                out.push(write_text_backup(&p, &text)?);
+            }
+        }
+        _ => {}
+    }
+    Ok(out)
+}
+
+/// 적용하고 기록을 갱신한다. 처음 바꾸는 에이전트만 previous 를 capture 한다 — 이미 기록이
+/// 있으면(꺼 둔 상태 포함) 원래 값을 절대 덮어쓰지 않는다.
+fn apply_tracked(home: &Path, id: &str, s: &Setup) -> std::io::Result<Vec<Written>> {
+    let mut state = load_agents_state();
+    let existing = record_in(&state, id);
+    let previous = match &existing {
+        Some(r) if !r.previous.is_empty() => r.previous.clone(),
+        _ => capture_previous(home, id),
+    };
+    let written = apply_agent(home, id, s)?;
+    let rec = AgentRecord { model: s.model.id.clone(), level: s.level.map(str::to_string), base: s.base.to_string(), applied: true, previous };
+    state.insert(id.to_string(), rec.to_json());
+    save_agents_state(&state);
+    Ok(written)
+}
+
+/// 기록된 에이전트를 원래대로. 서비스는 건드리지 않는다.
+fn restore_tracked(home: &Path, id: &str) -> std::io::Result<AgentRecord> {
+    let mut state = load_agents_state();
+    let mut rec = record_in(&state, id).ok_or_else(|| invalid(format!("{} has no vibe-proxy record — nothing to restore", agent_name(id))))?;
+    if rec.applied {
+        restore_agent(home, id, &rec.previous)?;
+    }
+    rec.applied = false;
+    state.insert(id.to_string(), rec.to_json());
+    save_agents_state(&state);
+    Ok(rec)
+}
+
+/// 기록된 에이전트 전부(또는 하나)를 되돌린다. 결과는 (id, 모델, Ok(쓴 파일 수)|Err).
+fn restore_agents(home: &Path, only: Option<&str>) -> Vec<(String, String, std::io::Result<usize>)> {
+    let state = load_agents_state();
+    let ids: Vec<String> = match only {
+        Some(id) => vec![id.to_string()],
+        None => state.keys().cloned().collect(),
+    };
+    ids.into_iter()
+        .filter_map(|id| record_in(&state, &id).map(|r| (id, r)))
+        .map(|(id, r)| {
+            let res = restore_tracked(home, &id).map(|x| x.previous.len());
+            (id.clone(), r.model.clone(), res)
+        })
+        .collect()
+}
+
+/// 꺼 둔(applied=false) 에이전트를 다시 적용한다 — `vibe-proxy on` 용.
+fn reapply_paused(home: &Path, base: &str, key: Option<&str>) -> Vec<(String, String, std::io::Result<usize>)> {
+    let state = load_agents_state();
+    let mut out = Vec::new();
+    for (id, v) in &state {
+        let Some(mut r) = AgentRecord::from_json(v) else { continue };
+        if r.applied {
+            continue;
+        }
+        let info = cached_model(&r.model).unwrap_or(ModelInfo { id: r.model.clone(), ..ModelInfo::default() });
+        let setup = Setup { model: &info, level: r.level.as_deref(), base, key };
+        let res = apply_tracked(home, id, &setup).map(|w| w.len());
+        r.applied = res.is_ok();
+        out.push((id.clone(), r.model.clone(), res));
+    }
+    out
+}
+
+/// `vibe-proxy state` 용 요약: "Claude Code → mistral-large-4-0 (applied) · OpenCode → … (paused)".
+fn agents_summary(_home: &Path) -> Option<String> {
+    let state = load_agents_state();
+    if state.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = state
+        .iter()
+        .filter_map(|(id, v)| AgentRecord::from_json(v).map(|r| format!("{} → {}{}", agent_name(id), r.model, if r.applied { "" } else { " (paused)" })))
+        .collect();
+    Some(parts.join(" · "))
+}
 fn tilde(p: &Path, home: &Path) -> String {
     match p.strip_prefix(home) {
         Ok(r) => format!("~/{}", r.display()),
@@ -1793,7 +2357,7 @@ fn save_model_cache(fetched_at: u64, models: &std::collections::BTreeMap<String,
     if let Some(parent) = model_cache_path().parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(model_cache_path(), text)
+    write_private(&model_cache_path(), text.as_bytes())
 }
 
 /// /v1/models 본문 → ModelInfo 목록(effort 는 아직 비어 있음). completion_chatfalse
@@ -2284,6 +2848,15 @@ fn describe_status(status: &Option<String>) -> String {
     }
 }
 
+/// 꺼 둔(off·restore) 에이전트면 그 사실을 덧붙인다.
+fn describe_paused(id: &str, status: &Option<String>) -> String {
+    let state = load_agents_state();
+    match record_in(&state, id) {
+        Some(r) if !r.applied && status.is_none() => format!("paused — was → {} (vibe-proxy on)", r.model),
+        _ => describe_status(status),
+    }
+}
+
 fn describe_route(id: &str) -> &'static str {
     match id {
         "claude" => "Anthropic Messages",
@@ -2329,10 +2902,10 @@ fn provider_list(home: &Path, base: &str) {
             .collect::<Vec<_>>()
             .join(", ");
         println!(
-            "  {} {:<16} {:<28} {}  [{}; {}]{}",
+            "  {} {:<16} {:<44} {}  [{}; {}]{}",
             mark,
             name,
-            describe_status(&status),
+            describe_paused(id, &status),
             files,
             describe_route(id),
             agent_base(id, base),
@@ -2400,11 +2973,11 @@ fn provider_tui(home: &Path, base: &str, refresh: bool) {
                     let mark = if *installed { "✓" } else { "·" };
                     let tail = if *installed { "" } else { "  (not installed)" };
                     lines.push(format!(
-                        " {} {} {:<16} {:<28} {}{}",
+                        " {} {} {:<16} {:<44} {}{}",
                         cursor,
                         mark,
                         name,
-                        describe_status(status),
+                        describe_paused(id, status),
                         describe_route(id),
                         tail
                     ));
@@ -2538,7 +3111,7 @@ fn apply_and_note(
 ) -> (usize, bool, Vec<String>) {
     let (id, _, _, _) = rows[agent];
     let setup = Setup { model, level, base, key };
-    match apply_agent(home, id, &setup) {
+    match apply_tracked(home, id, &setup) {
         Ok(written) => {
             let mut d = vec![format!(
                 "model: {}   reasoning: {}   base URL: {}",
@@ -2569,6 +3142,17 @@ fn cmd_provider(args: &[String]) {
     match args.first().map(String::as_str) {
         None if tty::is_tty() => provider_tui(&home, &base, false),
         Some("list") | None => provider_list(&home, &base),
+        Some("restore") => {
+            // 기록된 에이전트를 원래 provider 로(인자 없으면 전부). 서비스는 건드리지 않는다.
+            let results = restore_agents(&home, args.get(1).map(String::as_str));
+            if results.is_empty() {
+                println!("nothing to restore — no agent has a vibe-proxy record yet.");
+                println!("  (run `vibe-proxy provider <agent> <model>` once; it remembers the previous provider so `off` can restore it)");
+            } else {
+                print_agent_changes(&results, "restored");
+                println!("  (`vibe-proxy on` or `vibe-proxy provider <agent> <model>` switches back)");
+            }
+        }
         Some("refresh") => {
             println!("probing reasoning levels for every model …");
             match ensure_model_cache(&base, key.as_deref(), true, &mut |n| println!("  probing {} models", n)) {
@@ -2617,7 +3201,7 @@ fn cmd_provider(args: &[String]) {
                     std::process::exit(2);
                 }
             }
-            match apply_agent(&home, id, &Setup { model: info, level, base: &base, key: key.as_deref() }) {
+            match apply_tracked(&home, id, &Setup { model: info, level, base: &base, key: key.as_deref() }) {
                 Ok(written) => {
                     println!(
                         "✓ {} → {}{}",
@@ -5063,6 +5647,186 @@ mod provider_tests {
             assert!(std::fs::read_to_string(home.join(".dsh/profiles/web/cordis.patch.yml")).unwrap().contains("    reasoningEffort: off\n"));
             std::fs::remove_dir_all(&home).ok();
         });
+    }
+
+    /// 모든 에이전트 왕복: 적용(원래 값 기록) → restore → 원래 provider 로 → 재적용 → 다시 vibe-proxy.
+    /// 기록은 키 단위라 그 사이 바뀐 다른 설정은 건드리지 않는다.
+    #[test]
+    fn off_on_round_trip_restores_the_previous_selection() {
+        let home = tmp_home("restore");
+        let base = "http://127.0.0.1:8788";
+        with_xdg(&home, || {
+            std::fs::create_dir_all(home.join(".claude")).unwrap();
+            std::fs::write(claude_settings(&home), "{\"env\": {\"ANTHROPIC_AUTH_TOKEN\": \"zai\", \"ANTHROPIC_BASE_URL\": \"https://api.z.ai/api/anthropic\"}, \"permissions\": {}, \"model\": \"opus\"}\n").unwrap();
+            std::fs::create_dir_all(home.join(".codex")).unwrap();
+            std::fs::write(codex_config(&home), "model = \"gpt-5.5\"\n\n[projects.\"/x\"]\ntrust_level = \"trusted\"\n").unwrap();
+            std::fs::create_dir_all(agent_dir(&home, "opencode")).unwrap();
+            std::fs::write(opencode_config(&home), "{\n  // c\n  \"model\": \"zai/glm\",\n  \"provider\": {},\n}\n").unwrap();
+            std::fs::create_dir_all(agent_dir(&home, "pi")).unwrap();
+            std::fs::write(pi_models(&home), "{\"providers\": {}}\n").unwrap();
+            std::fs::write(pi_settings(&home), "{\"theme\": \"dark\"}\n").unwrap();
+            std::fs::create_dir_all(agent_dir(&home, "goose")).unwrap();
+            std::fs::write(goose_config(&home), "GOOSE_PROVIDER: anthropic\nGOOSE_MODEL: claude-x\n").unwrap();
+            std::fs::create_dir_all(agent_dir(&home, "hermes")).unwrap();
+            std::fs::write(hermes_config(&home), "model:\n  default: gpt-4o\n  provider: openai\n").unwrap();
+            std::fs::create_dir_all(agent_dir(&home, "openclaw")).unwrap();
+            std::fs::write(openclaw_config(&home), "{\"agents\": {\"defaults\": {\"model\": {\"primary\": \"zai/glm-5\"}, \"models\": {\"zai/glm-5\": {}}}}}\n").unwrap();
+            std::fs::create_dir_all(home.join(".dsh/profiles/web")).unwrap();
+            std::fs::write(home.join(".dsh/profiles/web/cordis.patch.yml"), "- id: llm-pi-ai\n  config:\n    providers:\n      zai:\n        apiKeyEnv: ZAI\n- id: agent-default-model\n  config:\n    provider: zai\n    model: glm\n").unwrap();
+
+            let m = info("mistral-large-4-0");
+            for (id, _, _) in AGENTS {
+                apply_tracked(&home, id, &setup(&m, base, Some("k:1"), Some("high"))).unwrap_or_else(|e| panic!("{}: {}", id, e));
+            }
+            let state = load_agents_state();
+            let prev = |id: &str, k: &str| state[id]["previous"][k].clone();
+            assert_eq!(prev("claude", "env.ANTHROPIC_BASE_URL"), "https://api.z.ai/api/anthropic");
+            assert_eq!(prev("claude", "env.ANTHROPIC_API_KEY"), Value::Null); // 원래 없던 키
+            assert_eq!(prev("codex", "model"), "gpt-5.5");
+            assert_eq!(prev("codex", "model_provider"), Value::Null);
+            assert_eq!(prev("opencode", "model"), "zai/glm");
+            assert_eq!(prev("pi", "defaultProvider"), Value::Null);
+            assert_eq!(prev("goose", "GOOSE_PROVIDER"), "anthropic");
+            assert_eq!(prev("hermes", "model.provider"), "openai");
+            assert_eq!(prev("openclaw", "agents.defaults.model.primary"), "zai/glm-5");
+            let dsh_prev = state["dsh"]["previous"].as_object().unwrap();
+            assert_eq!(dsh_prev.len(), 1);
+            assert_eq!(dsh_prev.values().next().unwrap()["provider"], "zai");
+            for (id, _, _) in AGENTS {
+                assert!(record_in(&state, id).unwrap().applied, "{}", id);
+            }
+
+            // 그 사이 사용자가 다른 설정을 바꿔도 restore 는 그걸 건드리지 않는다
+            {
+                let mut c = read_json_object(&claude_settings(&home)).unwrap();
+                object_mut(&mut c, "permissions").insert("allow".into(), json!(["Bash(ls:*)"]));
+                write_json_backup(&claude_settings(&home), &c).unwrap();
+            }
+
+            // off: 전부 원래대로
+            let results = restore_agents(&home, None);
+            assert_eq!(results.len(), AGENTS.len());
+            assert!(results.iter().all(|r| r.2.is_ok()), "{:?}", results);
+            let c: Value = serde_json::from_slice(&std::fs::read(claude_settings(&home)).unwrap()).unwrap();
+            assert_eq!(c["env"]["ANTHROPIC_BASE_URL"], "https://api.z.ai/api/anthropic");
+            assert_eq!(c["env"]["ANTHROPIC_AUTH_TOKEN"], "zai");
+            assert!(c["env"].get("ANTHROPIC_API_KEY").is_none() && c["env"].get("ANTHROPIC_MODEL").is_none());
+            assert_eq!(c["model"], "opus");
+            assert_eq!(c["permissions"]["allow"][0], "Bash(ls:*)"); // 중간에 추가한 것 유지
+            let codex = read_trimmed(&codex_config(&home));
+            assert_eq!(toml_get_top(&codex, "model").as_deref(), Some("gpt-5.5"));
+            assert!(toml_get_top(&codex, "model_provider").is_none() && toml_get_top(&codex, "model_reasoning_effort").is_none());
+            assert!(codex.contains("[model_providers.vibe-proxy]")); // 프로바이더 표는 남는다
+            let oc = read_trimmed(&opencode_config(&home));
+            assert_eq!(jsonc_get_string(&oc, &["model"]).as_deref(), Some("zai/glm"));
+            assert!(oc.contains("// c") && oc.contains("\"vibe-proxy\""));
+            let ps: Value = serde_json::from_slice(&std::fs::read(pi_settings(&home)).unwrap()).unwrap();
+            assert!(ps.get("defaultProvider").is_none() && ps.get("defaultModel").is_none());
+            assert_eq!(ps["theme"], "dark");
+            let goose = read_trimmed(&goose_config(&home));
+            assert_eq!(yaml_get_top(&goose, "GOOSE_PROVIDER").as_deref(), Some("anthropic"));
+            assert_eq!(yaml_get_top(&goose, "GOOSE_MODEL").as_deref(), Some("claude-x"));
+            assert!(yaml_get_nested(&goose, "openai", "OPENAI_HOST").is_some());
+            let hermes = read_trimmed(&hermes_config(&home));
+            assert_eq!(yaml_get_nested(&hermes, "model", "provider").as_deref(), Some("openai"));
+            assert_eq!(yaml_get_nested(&hermes, "model", "default").as_deref(), Some("gpt-4o"));
+            assert!(yaml_get_nested(&hermes, "model", "api_key").is_none());
+            let ocj: Value = serde_json::from_slice(&std::fs::read(openclaw_config(&home)).unwrap()).unwrap();
+            assert_eq!(ocj["agents"]["defaults"]["model"]["primary"], "zai/glm-5");
+            assert!(ocj["agents"]["defaults"]["models"]["vibe-proxy/mistral-large-4-0"].is_object());
+            let patch = read_trimmed(&home.join(".dsh/profiles/web/cordis.patch.yml"));
+            assert!(patch.contains("    provider: zai\n    model: glm\n") && !patch.contains("    reasoningEffort:"));
+            assert!(patch.contains("      vibe-proxy:"));
+            for (id, _, _) in AGENTS {
+                assert!(!record_in(&load_agents_state(), id).unwrap().applied, "{}", id);
+                assert_eq!(agent_status(&home, id, base), None, "{}", id);
+            }
+            let again = restore_agents(&home, None); // 이미 되돌린 상태 — 조용히 통과
+            assert!(again.iter().all(|r| r.2.is_ok()));
+
+            // on: 다시 vibe-proxy 로, previous 는 그대로
+            let reap = reapply_paused(&home, base, Some("k:1"));
+            assert_eq!(reap.len(), AGENTS.len());
+            assert!(reap.iter().all(|r| r.2.is_ok()), "{:?}", reap);
+            for (id, _, _) in AGENTS {
+                assert_eq!(agent_status(&home, id, base).as_deref(), Some("mistral-large-4-0"), "{}", id);
+                assert!(record_in(&load_agents_state(), id).unwrap().applied);
+            }
+            assert!(reapply_paused(&home, base, Some("k:1")).is_empty()); // 적용된 건 다시 안 건드림
+            assert_eq!(load_agents_state()["claude"]["previous"]["env.ANTHROPIC_BASE_URL"], "https://api.z.ai/api/anthropic");
+            // 모델을 바꿔 다시 적용해도 원래 값은 유지
+            apply_tracked(&home, "claude", &setup(&info("mistral-small-latest"), base, Some("k:1"), None)).unwrap();
+            let st = load_agents_state();
+            assert_eq!(st["claude"]["model"], "mistral-small-latest");
+            assert_eq!(st["claude"]["previous"]["model"], "opus");
+            assert_eq!(st["claude"]["level"], Value::Null);
+            // 하나만 되돌리기 + 기록 없는 것은 빈 결과
+            restore_agents(&home, Some("claude"));
+            assert!(agent_status(&home, "claude", base).is_none());
+            assert_eq!(agent_status(&home, "codex", base).as_deref(), Some("mistral-large-4-0"));
+            assert!(restore_agents(&home, Some("goose-x")).is_empty());
+            assert!(agents_summary(&home).unwrap().contains("Claude Code → mistral-small-latest (paused)"));
+            std::fs::remove_dir_all(&home).ok();
+        });
+    }
+
+    /// 기록 없이(옛 버전으로) 적용된 에이전트: 처음 기록할 때 현재 값이 vibe-proxy 를 가리키면
+    /// 가장 오래된 백업에서 원래 provider 를 찾아 previous 로 삼는다.
+    #[test]
+    fn untracked_takeover_recovers_previous_from_the_oldest_backup() {
+        let home = tmp_home("migrate");
+        let base = "http://127.0.0.1:8788";
+        with_xdg(&home, || {
+            std::fs::create_dir_all(home.join(".claude")).unwrap();
+            std::fs::write(claude_settings(&home), "{\"env\": {\"ANTHROPIC_BASE_URL\": \"https://api.z.ai/api/anthropic\", \"ANTHROPIC_AUTH_TOKEN\": \"zai\"}, \"model\": \"opus\"}\n").unwrap();
+            let m = info("mistral-large-4-0");
+            // 옛 버전처럼 기록 없이 두 번 적용(백업이 두 개 생긴다)
+            apply_agent(&home, "claude", &setup(&m, base, Some("k:1"), None)).unwrap();
+            apply_agent(&home, "claude", &setup(&info("mistral-small-latest"), base, Some("k:1"), None)).unwrap();
+            let prev = capture_previous(&home, "claude");
+            assert_eq!(prev["env.ANTHROPIC_BASE_URL"], "https://api.z.ai/api/anthropic");
+            assert_eq!(prev["env.ANTHROPIC_AUTH_TOKEN"], "zai");
+            assert_eq!(prev["model"], "opus");
+            // 이제 추적하면서 적용 → restore → z.ai 로 돌아간다
+            apply_tracked(&home, "claude", &setup(&m, base, Some("k:1"), None)).unwrap();
+            restore_agents(&home, Some("claude"));
+            let c: Value = serde_json::from_slice(&std::fs::read(claude_settings(&home)).unwrap()).unwrap();
+            assert_eq!(c["env"]["ANTHROPIC_BASE_URL"], "https://api.z.ai/api/anthropic");
+            assert_eq!(c["env"]["ANTHROPIC_AUTH_TOKEN"], "zai");
+            assert!(c["env"].get("ANTHROPIC_API_KEY").is_none());
+            // 파일이 아예 없던 에이전트는 모든 키가 "원래 없음" → restore 가 지운다
+            apply_tracked(&home, "codex", &setup(&m, base, None, None)).unwrap();
+            let prev = load_agents_state()["codex"]["previous"].clone();
+            assert_eq!(prev["model"], Value::Null);
+            restore_agents(&home, Some("codex"));
+            let t = read_trimmed(&codex_config(&home));
+            assert!(toml_get_top(&t, "model").is_none() && toml_get_top(&t, "model_provider").is_none());
+            // 백업이 없고 이미 ours 인 상태면 그대로 둔다(어떻게든 복구 가능)
+            assert!(!selection_is_ours("codex", &capture_previous(&home, "codex")));
+            std::fs::remove_dir_all(&home).ok();
+        });
+    }
+
+    #[test]
+    fn removal_editors() {
+        let t = "{\n  // c\n  \"a\": 1,\n  \"model\": \"x\",\n  \"z\": { \"q\": 1, },\n  \"last\": true\n}\n";
+        let r = jsonc_remove(t, &["model"]).unwrap();
+        assert_eq!(r, "{\n  // c\n  \"a\": 1,\n  \"z\": { \"q\": 1, },\n  \"last\": true\n}\n");
+        let r = jsonc_remove(&r, &["last"]).unwrap();
+        assert!(r.contains("\"z\": { \"q\": 1, }\n}"), "{:?}", r);
+        assert!(jsonc_remove(&r, &["nope"]).is_none());
+        assert_eq!(jsonc_remove("{\"a\":1}", &["a"]).unwrap(), "{}");
+        let t = "model = \"m\"\nmodel_provider = \"vibe-proxy\"\nmodel_reasoning_effort = \"high\"\n\n[x]\ny = 1\n";
+        let r = toml_remove_top(&toml_remove_top(&toml_remove_top(t, "model_provider"), "model_reasoning_effort"), "model");
+        assert_eq!(r, "\n[x]\ny = 1\n");
+        let t = "GOOSE_PROVIDER: openai\nGOOSE_MODE: auto\nGOOSE_MODEL: m\nopenai:\n  OPENAI_HOST: h\n  OPENAI_API_KEY: k\n";
+        let r = yaml_remove_nested(&yaml_remove_top(t, "GOOSE_PROVIDER"), "openai", "OPENAI_API_KEY");
+        assert_eq!(r, "GOOSE_MODE: auto\nGOOSE_MODEL: m\nopenai:\n  OPENAI_HOST: h\n");
+        assert_eq!(yaml_remove_top("a: 1\n", "nope"), "a: 1\n");
+        assert_eq!(yaml_remove_nested("model:\n  default: x\n", "model", "default"), "model:\n");
+        let mut obj = json!({"a": {"b": 1, "c": 2}}).as_object().unwrap().clone();
+        assert_eq!(json_remove_path(&mut obj, "a.b"), Some(json!(1)));
+        assert_eq!(obj, json!({"a": {"c": 2}}).as_object().unwrap().clone());
     }
 
     #[test]

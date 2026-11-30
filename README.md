@@ -91,7 +91,7 @@ claude
 |---|---|
 | `vibe-proxy install` | install as a systemd **user** service and start it (boot-persistent). Safe to re-run: an existing install keeps its `--host`/`--port`, and the service restarts on the new binary |
 | `vibe-proxy update` | self-update from the latest GitHub release and restart the service |
-| `vibe-proxy on` / `off` | start / stop the service |
+| `vibe-proxy on` / `off` | start / stop the service. **`off` also puts every agent that `provider` configured back on its previous provider** (Claude Code → its old `ANTHROPIC_BASE_URL`, OpenCode → its old default model, …); `on` switches them back to vibe-proxy. `uninstall`/`purge` restore too |
 | `vibe-proxy state` | full state: version, service, memory, listener, key, paths, last log lines |
 | `vibe-proxy login` | store your Vibe API key (`~/.config/vibe-proxy/key`, mode 600) |
 | `vibe-proxy provider` | **set up your agents**: detects Claude Code, Codex, OpenCode, pi, Goose, Hermes, OpenClaw and DSH on this machine, lists the Mistral models **with the reasoning levels each one accepts** (probed once, cached), lets you arrow-pick a model and a level, and writes each agent's config (previous file kept as `.bak-vibe-proxy-<timestamp>`). `provider list` prints the table without the menu, `provider <agent> <model> [level]` sets one directly, `provider refresh` re-probes |
@@ -188,6 +188,18 @@ The menu lists the agents it found on the machine (directory **or** binary on `P
 
 Rules: the stored Vibe key is embedded where the agent refuses to run without one (Claude Code, pi, Goose, Hermes) and omitted where the proxy injects it anyway (Codex, DSH; OpenCode/OpenClaw get it only if one is stored). Existing files are edited in place — JSON via serde, TOML/YAML/DSH line-by-line, OpenCode's JSONC with a comment- and trailing-comma-aware scanner — so everything you had (other providers, projects, MCP servers, permissions) stays. A changed file is first copied to `<file>.bak-vibe-proxy-<UTC timestamp>`; re-running with the same model changes nothing and creates no new backup. Configs point at `http://127.0.0.1:8788` (or the `--host/--port` of your install).
 
+#### Switching back
+
+`vibe-proxy provider` remembers, per agent, what the selection keys pointed at *before* it touched them (`~/.config/vibe-proxy/agents.json`, mode 600): Claude Code's `model` + `env.ANTHROPIC_BASE_URL/API_KEY/AUTH_TOKEN/MODEL`, Codex `model`/`model_provider`/`model_reasoning_effort`, OpenCode's default `model`, pi's `defaultProvider`/`defaultModel`, Goose `GOOSE_PROVIDER`/`GOOSE_MODEL`, Hermes' `model.*`, OpenClaw's `agents.defaults.model.primary`, DSH's `agent-default-model`. Keys that didn't exist before are removed again; anything else you changed in the meantime is left alone (it's a key-level restore, not a file restore). The vibe-proxy provider entries stay in place so switching back is instant.
+
+```
+vibe-proxy off                  # stop the proxy AND restore the agents it configured
+vibe-proxy on                   # start it and switch them back to vibe-proxy
+vibe-proxy provider restore claude   # just one agent, service untouched
+```
+
+`provider list` and the menu show a restored agent as `paused — was → <model> (vibe-proxy on)`. Agents configured by an earlier version (before tracking) are picked up the next time you apply them: if the current selection already points at vibe-proxy, the previous values are recovered from the oldest `.bak-vibe-proxy-*` file.
+
 #### Reasoning levels, per model
 
 Mistral doesn't publish which `reasoning_effort` values each model accepts, but it tells you when you send one it doesn't like: `reasoning_effort xhigh is not supported for this model, supported values: [high, low, …]`. That check happens before inference, so `vibe-proxy provider` **probes every model once** (8 in parallel, ~5 s for 35 models, no tokens billed) and caches the answer in `~/.config/vibe-proxy/models.json` together with the `/v1/models` metadata (context window, vision). The cache is refreshed after 7 days or on demand (`vibe-proxy provider refresh`).
@@ -250,6 +262,9 @@ vibe-proxy login
 #      (기존 파일은 .bak-vibe-proxy-<시각> 으로 남김)
 #    - 모델마다 받는 reasoning level 은 자동으로 프로브해 목록 옆에 보여 준다
 #      (캐시: ~/.config/vibe-proxy/models.json, 7일마다 또는 `vibe-proxy provider refresh`)
+#    - 원래 provider 로 돌아가기: `vibe-proxy off` 는 서비스를 끄면서 vibe-proxy 가
+#      설정한 에이전트를 원래대로 되돌리고, `vibe-proxy on` 이 다시 적용한다
+#      (Claude Code 의 ANTHROPIC_BASE_URL 등 바꾸기 전 값을 기억해 뒀다가 복원)
 ```
 
 `vibe-proxy on`·`off` 로 켜고 끄고, `state` 로 확인. 업데이트는 설치 스크립트 재실행 또는 `vibe-proxy update`. 로그: `journalctl --user -u vibe-proxy -f`
