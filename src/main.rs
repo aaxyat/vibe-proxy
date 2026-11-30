@@ -1,6 +1,7 @@
 //! vibe-proxy — api.mistral.ai 로컬 리버스 프록시
 //!
-//! chat/completions POST 본문에 metadata.call_source = "vibe_code" 를 주입해
+//! chat/completions POST 본문에 공식 Vibe CLI 와 같은 metadata(call_source = "vibe_code" 등)
+//! 와 User-Agent 를 넣어
 //! Mistral 플랜 사용량이 월 $15 API 크레딧 대신 월 $150 Vibe & Studio 할당량에서
 //! 차감되게 한다(2026-11-30 실측 기준, 비공식 동작 — README 참고).
 //!
@@ -3473,6 +3474,156 @@ fn connect_upstream(upstream: &str) -> std::io::Result<Box<dyn ReadWrite>> {
     Ok(Box::new(rustls::StreamOwned::new(client, tcp)))
 }
 
+// ---------------------------------------------------------------------------
+// 업스트림 요청을 공식 Vibe CLI 와 같은 모양으로 — vibe 3.1.5(mistralai SDK 3.5.0) 소스 기준
+//
+// CLI 는 chat/completions 에 User-Agent `mistral-client-python/Mistral-Vibe/<버전>`,
+// Accept 를 스트림이면 text/event-stream, 아니면 application/json 로 보내고 본문에
+// metadata{call_source, call_type, host_kind, version, os, arch, os_version,
+// agent_entrypoint, agent_version, client_name, client_version, session_id, message_id}
+// 를 전부 문자열로 넣는다. 프록시가 Vibe 경로를 대신 타는 이상 같은 모양을 유지한다.
+// ---------------------------------------------------------------------------
+
+/// 설치된 vibe CLI 의 버전(한 번만 조사). VIBE_PROXY_VIBE_VERSION 로 재정의, 없으면 조사한 버전.
+fn vibe_version() -> &'static str {
+    static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        if let Ok(v) = std::env::var("VIBE_PROXY_VIBE_VERSION") {
+            if !v.trim().is_empty() {
+                return v.trim().to_string();
+            }
+        }
+        std::process::Command::new("vibe")
+            .arg("--version")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|s| s.split_whitespace().nth(1).map(str::to_string))
+            .unwrap_or_else(|| "3.1.5".to_string())
+    })
+}
+
+fn vibe_user_agent() -> String {
+    format!("mistral-client-python/Mistral-Vibe/{}", vibe_version())
+}
+
+/// CLI 의 get_platform_id 와 같은 값(darwin·linux·windows).
+fn platform_id() -> &'static str {
+    match std::env::consts::OS {
+        "macos" => "darwin",
+        other => other,
+    }
+}
+
+/// CLI 의 get_platform_version 과 비슷하게: linux 는 배포판 PRETTY_NAME, 없으면 커널 릴리스.
+fn os_version() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(s) = std::fs::read_to_string("/etc/os-release") {
+            for l in s.lines() {
+                if let Some(v) = l.strip_prefix("PRETTY_NAME=") {
+                    return Some(v.trim_matches('"').to_string());
+                }
+            }
+        }
+        return std::fs::read_to_string("/proc/sys/kernel/osrelease").ok().map(|s| s.trim().to_string());
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// FNV-1a 64 두 줄로 만든 UUID 모양 id — 세션·메시지 식별용(내용 기반 결정론).
+fn content_id(text: &str) -> String {
+    let fnv = |seed: u64, salt: u64, bytes: &[u8]| -> u64 {
+        let mut h = seed ^ salt;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h
+    };
+    let b = text.as_bytes();
+    let h1 = fnv(0x6c62272e07bb0142, 0x9e, b);
+    let h2 = fnv(0x6c62272e07bb0142, 0x5b, b);
+    let hex = format!("{:016x}{:016x}", h1, h2);
+    format!("{}-{}-{}-{}-{}", &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32])
+}
+
+/// 메시지 하나의 사용자 텍스트(OpenAI 형식: 문자열 또는 파트 배열).
+fn message_text(m: &Value) -> String {
+    match m.get("content") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter(|p| p.get("type").and_then(Value::as_str).map(|t| t.ends_with("text")).unwrap_or(false))
+            .filter_map(|p| p.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// (role, 텍스트) 목록 — chat/completions 의 messages 와 Responses API 의 input 둘 다.
+fn conversation(obj: &Map<String, Value>) -> Vec<(String, String)> {
+    if let Some(msgs) = obj.get("messages").and_then(Value::as_array) {
+        return msgs
+            .iter()
+            .map(|m| (vstr(m, "role").unwrap_or("").to_string(), message_text(m)))
+            .collect();
+    }
+    // Responses: {"type":"message","role":"user","content":[{"type":"input_text","text":…}]},
+    // {"type":"function_call_output", …} 는 tool 결과
+    match obj.get("input") {
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|it| match vstr(it, "type") {
+                Some("function_call_output") => ("tool".to_string(), String::new()),
+                Some("message") => (vstr(it, "role").unwrap_or("").to_string(), message_text(it)),
+                _ => (String::new(), String::new()),
+            })
+            .collect(),
+        Some(Value::String(s)) => vec![("user".to_string(), s.clone())],
+        _ => Vec::new(),
+    }
+}
+
+/// CLI 가 본문에 넣는 metadata. 클라이언트가 보낸 metadata 필드는 보존하고 CLI 필드를 채운다.
+/// call_type: 마지막이 tool 결과면 secondary_call, 아니면 main_call(CLI 의 request_call_type 기준).
+/// session_id 는 첫 user 메시지, message_id 는 마지막 user 메시지의 내용 id — 대화 중 일정.
+fn vibe_metadata(obj: &Map<String, Value>) -> Map<String, Value> {
+    let mut md = match obj.get("metadata") {
+        Some(Value::Object(m)) => m.clone(),
+        _ => Map::new(),
+    };
+    let conv = conversation(obj);
+    let last_role = conv.last().map(|(r, _)| r.as_str()).unwrap_or("");
+    let s = |v: &str| Value::String(v.to_string());
+    md.insert("call_source".into(), s("vibe_code"));
+    md.insert("call_type".into(), s(if last_role == "tool" { "secondary_call" } else { "main_call" }));
+    md.insert("host_kind".into(), s("local"));
+    md.insert("version".into(), s(vibe_version()));
+    md.insert("os".into(), s(platform_id()));
+    md.insert("arch".into(), s(&std::env::consts::ARCH.to_ascii_lowercase()));
+    if let Some(v) = os_version() {
+        md.insert("os_version".into(), s(&v));
+    }
+    md.insert("agent_entrypoint".into(), s("cli"));
+    md.insert("agent_version".into(), s(vibe_version()));
+    md.insert("client_name".into(), s("vibe_client"));
+    md.insert("client_version".into(), s(vibe_version()));
+    let users: Vec<&str> = conv.iter().filter(|(r, _)| r == "user").map(|(_, t)| t.as_str()).collect();
+    if let Some(first) = users.first() {
+        md.insert("session_id".into(), s(&content_id(first)));
+    }
+    if let Some(last) = users.last() {
+        md.insert("message_id".into(), s(&content_id(last)));
+    }
+    md
+}
+
 /// JSON 객체 본문에 metadata.call_source 를 병합한다.
 /// 표준 JSON만, 유한 float만, i64/u64 정수만 다룬다(원본 사양과 같은 계약).
 fn inject_metadata(body: &[u8]) -> Option<Vec<u8>> {
@@ -3481,11 +3632,7 @@ fn inject_metadata(body: &[u8]) -> Option<Vec<u8>> {
         serde_json::Value::Object(map) => map,
         _ => return None,
     };
-    let mut md = match obj.get("metadata") {
-        Some(serde_json::Value::Object(m)) => m.clone(),
-        _ => serde_json::Map::new(),
-    };
-    md.insert("call_source".into(), serde_json::json!("vibe_code"));
+    let md = vibe_metadata(&obj);
     obj.insert("metadata".into(), serde_json::Value::Object(md));
     serde_json::to_vec(&serde_json::Value::Object(obj)).ok()
 }
@@ -3519,11 +3666,7 @@ fn compat_prepare_body(body: &[u8]) -> Option<Vec<u8>> {
     if let Some(v) = obj.remove("max_completion_tokens") {
         obj.entry("max_tokens").or_insert(v);
     }
-    let mut md = match obj.get("metadata") {
-        Some(serde_json::Value::Object(m)) => m.clone(),
-        _ => serde_json::Map::new(),
-    };
-    md.insert("call_source".into(), serde_json::json!("vibe_code"));
+    let md = vibe_metadata(&obj);
     obj.insert("metadata".into(), serde_json::Value::Object(md));
     serde_json::to_vec(&serde_json::Value::Object(obj)).ok()
 }
@@ -3787,11 +3930,7 @@ fn codex_prepare_body(body: &[u8]) -> Option<Vec<u8>> {
             obj.remove("reasoning");
         }
     }
-    let mut md = match obj.get("metadata") {
-        Some(Value::Object(m)) => m.clone(),
-        _ => Map::new(),
-    };
-    md.insert("call_source".into(), json!("vibe_code"));
+    let md = vibe_metadata(&obj);
     obj.insert("metadata".into(), Value::Object(md));
     serde_json::to_vec(&Value::Object(obj)).ok()
 }
@@ -4057,7 +4196,7 @@ fn anthropic_to_openai(body: &[u8]) -> Option<ClaudeReq> {
         // 마지막 청크에 usage 를 싣게 한다 — message_delta 의 토큰 수에 쓴다
         up.insert("stream_options".into(), json!({ "include_usage": true }));
     }
-    up.insert("metadata".into(), json!({ "call_source": "vibe_code" }));
+    up.insert("metadata".into(), Value::Object(vibe_metadata(&up)));
 
     Some(ClaudeReq {
         upstream: serde_json::to_vec(&Value::Object(up)).ok()?,
@@ -4596,6 +4735,8 @@ fn forward_one(
         None
     };
     let injected = prepared_vec.is_some() || claude_req.is_some();
+    // metadata 를 넣는 요청만 Vibe CLI 모양(헤더)으로 바꾼다 — 나머지 경로는 그대로 통과
+    let vibe_shape = injected;
     let send_body: &[u8] = claude_req
         .as_ref()
         .map(|r| r.upstream.as_slice())
@@ -4616,7 +4757,16 @@ fn forward_one(
         if claude && (lower.starts_with("anthropic-") || lower == "x-api-key") {
             continue;
         }
+        // Vibe 경로를 대신 타는 요청은 CLI 와 같은 User-Agent·Accept 를 쓴다(아래서 넣는다)
+        if vibe_shape && (lower == "user-agent" || lower == "accept") {
+            continue;
+        }
         req.extend_from_slice(format!("{}: {}\r\n", k, v).as_bytes());
+    }
+    if vibe_shape {
+        let stream = serde_json::from_slice::<Value>(send_body).ok().and_then(|v| v.get("stream").and_then(Value::as_bool)).unwrap_or(false);
+        req.extend_from_slice(format!("User-Agent: {}\r\n", vibe_user_agent()).as_bytes());
+        req.extend_from_slice(format!("Accept: {}\r\n", if stream { "text/event-stream" } else { "application/json" }).as_bytes());
     }
     // 클라이언트가 자기 키를 안 보냈을 때만 저장된 키를 넣어준다
     let mut has_auth = head
@@ -4897,7 +5047,8 @@ mod tests {
         assert_eq!(up["stop"], json!(["END", "STOP"]));
         assert_eq!(up["stream"], true);
         assert_eq!(up["stream_options"], json!({"include_usage": true}));
-        assert_eq!(up["metadata"], json!({"call_source": "vibe_code"}));
+        assert_eq!(up["metadata"]["call_source"], "vibe_code");
+        assert_eq!(up["metadata"]["client_name"], "vibe_client"); // Vibe CLI 와 같은 모양(나머지 필드는 vibe_metadata 테스트에서)
         // 화이트리스트 밖(thinking·metadata.user_id)은 버린다
         assert!(up.get("thinking").is_none());
         assert!(up.get("stream_options").is_some());
@@ -5829,13 +5980,64 @@ mod provider_tests {
         assert_eq!(obj, json!({"a": {"c": 2}}).as_object().unwrap().clone());
     }
 
+    /// Vibe CLI 모양의 metadata: CLI 필드 전부(문자열) + 클라이언트 metadata 보존,
+    /// call_type 은 마지막이 tool 결과일 때만 secondary_call, id 는 내용 기반으로 일정.
+    #[test]
+    fn vibe_metadata_matches_the_cli_shape() {
+        let body: Map<String, Value> = serde_json::from_value(json!({
+            "model": "m", "stream": true, "metadata": {"team": "x"},
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": [{"type": "text", "text": "first question"}]},
+                {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": [{"type": "text", "text": "second question"}]}
+            ]
+        })).unwrap();
+        let md = vibe_metadata(&body);
+        for k in ["call_source", "call_type", "host_kind", "version", "os", "arch", "agent_entrypoint", "agent_version", "client_name", "client_version", "session_id", "message_id", "team"] {
+            assert!(md.get(k).and_then(Value::as_str).is_some(), "{} missing/not a string", k);
+        }
+        assert_eq!(md["call_source"], "vibe_code");
+        assert_eq!(md["call_type"], "main_call");
+        assert_eq!(md["host_kind"], "local");
+        assert_eq!(md["client_name"], "vibe_client");
+        assert_eq!(md["version"], md["agent_version"]);
+        assert_eq!(md["version"], md["client_version"]);
+        assert_eq!(md["os"], platform_id());
+        assert_eq!(md["team"], "x"); // 클라이언트 필드 보존
+        assert_ne!(md["session_id"], md["message_id"]); // 첫 user 와 마지막 user 이 다르다
+        assert_eq!(md["session_id"].as_str().unwrap().len(), 36);
+        // 같은 첫 메시지로 이어지는 턴: session_id 동일, tool 결과가 마지막이면 secondary_call
+        let mut turn2 = body.clone();
+        turn2.get_mut("messages").unwrap().as_array_mut().unwrap().push(json!({"role": "tool", "tool_call_id": "c", "content": "out"}));
+        let md2 = vibe_metadata(&turn2);
+        assert_eq!(md2["session_id"], md["session_id"]);
+        assert_eq!(md2["message_id"], md["message_id"]);
+        assert_eq!(md2["call_type"], "secondary_call");
+        // Responses API input 도 같은 기준
+        let codex: Map<String, Value> = serde_json::from_value(json!({"model": "m", "input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+            {"type": "function_call_output", "call_id": "x", "output": "o"}
+        ]})).unwrap();
+        let md3 = vibe_metadata(&codex);
+        assert_eq!(md3["call_type"], "secondary_call");
+        assert!(md3.get("session_id").is_some());
+        // metadata 가 객체가 아니면 대체, 없으면 새로
+        let flat: Map<String, Value> = serde_json::from_value(json!({"model": "m", "metadata": "bad", "messages": []})).unwrap();
+        assert!(vibe_metadata(&flat).get("call_source").is_some());
+        assert_eq!(content_id("a"), content_id("a"));
+        assert_ne!(content_id("a"), content_id("b"));
+        assert!(vibe_user_agent().starts_with("mistral-client-python/Mistral-Vibe/"));
+    }
+
     #[test]
     fn codex_prepare_body_filters_and_injects() {
         let body = br#"{"model":"m","stream":true,"tools":[{"type":"function","name":"exec"},{"type":"web_search"},{"type":"namespace","name":"g","tools":[]}],"tool_choice":"auto","parallel_tool_calls":true,"reasoning":{"effort":"xhigh","summary":"auto"},"store":false,"include":["reasoning.encrypted_content"],"metadata":{"a":1}}"#;
         let out: Value = serde_json::from_slice(&codex_prepare_body(body).unwrap()).unwrap();
         assert_eq!(out["tools"], json!([{"type":"function","name":"exec"}]));
         assert_eq!(out["reasoning"], json!({"summary":"auto"}));
-        assert_eq!(out["metadata"], json!({"a":1,"call_source":"vibe_code"}));
+        assert_eq!(out["metadata"]["a"], 1);
+        assert_eq!(out["metadata"]["call_source"], "vibe_code");
         assert_eq!(out["store"], false);
         assert_eq!(out["include"], json!(["reasoning.encrypted_content"]));
         let only_builtin = br#"{"model":"m","tools":[{"type":"web_search"}],"tool_choice":"auto","reasoning":{"effort":"low"}}"#;

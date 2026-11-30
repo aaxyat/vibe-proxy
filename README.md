@@ -109,11 +109,27 @@ Service logs: `journalctl --user -u vibe-proxy -f`
 
 For every request that passes through:
 
-- **`POST … /chat/completions` with a JSON-object body** — merges `metadata.call_source = "vibe_code"` into the body (your own `metadata` fields are preserved), then forwards it.
+- **`POST … /chat/completions` with a JSON-object body** — merges the Vibe CLI's `metadata` into the body (your own `metadata` fields are preserved), sets the CLI's `User-Agent`/`Accept`, then forwards it. See [Same shape as the official CLI](#same-shape-as-the-official-cli).
 - **Everything else** — forwarded byte-for-byte (method, path, query, headers).
 - **Responses** — streamed through unbuffered (chunked transfer), so SSE streaming works.
 - **Your key** — never stored by the proxy unless you opt in via `login`; even then it is only attached when your request has no `Authorization` header, and it never leaves your machine except toward `api.mistral.ai`.
 - **Malformed bodies** (broken JSON, non-standard constants such as `NaN`/`Infinity`, out-of-range integers) are passed through untouched rather than rewritten — the proxy never makes a request *more* broken than the client sent.
+
+#### Same shape as the official CLI
+
+The proxy rides the Vibe quota on the client's behalf, so upstream it looks like the official client. Read off the installed `vibe` 3.1.5 (`mistralai` SDK 3.5.0, Speakeasy-generated) source — `vibe/utils/http.py`, `core/telemetry/build_metadata.py`, `mistralai_vibe_local_harness/vibe/adapters/mistral.py`:
+
+| | official Vibe CLI | vibe-proxy |
+|---|---|---|
+| `User-Agent` | `mistral-client-python/Mistral-Vibe/<version>` | same — version detected from the installed `vibe --version` (override: `VIBE_PROXY_VIBE_VERSION`), falls back to 3.1.5 |
+| `Accept` | `text/event-stream` when streaming, else `application/json` | same (from the request's `stream` flag) |
+| `metadata.call_source` | `"vibe_code"` | same |
+| `metadata.call_type` | `main_call` for a turn's first call, `secondary_call` for tool iterations / compaction | `secondary_call` when the last message is a tool result, else `main_call` |
+| `metadata.host_kind`, `version`, `os`, `arch`, `os_version`, `agent_entrypoint`, `agent_version`, `client_name` (`vibe_client`), `client_version` | the CLI's own values | the proxy host's values, same version string, `agent_entrypoint: cli` |
+| `metadata.session_id`, `message_id` | the CLI's session / current user-message ids | deterministic ids hashed from the first / last user message text — stable within a conversation |
+| everything else (model, messages, tools, sampling) | — | the client's, unchanged |
+
+Applied on every route where metadata is injected (`/v1`, `/openai`, `/claude`, `/codex`); other paths (e.g. `/v1/models`) pass through with the client's own headers.
 
 Non-goals: no config files, no telemetry, no async runtime. The whole thing is one [`src/main.rs`](src/main.rs) you can read in a sitting.
 
@@ -248,7 +264,8 @@ vibe-proxy login
 
 # 3) 클라이언트 base URL 을 http://127.0.0.1:8788/v1 로 지정
 #    - 요청에 Authorization 이 없으면 저장한 키를 자동으로 붙인다
-#    - chat/completions 에 metadata.call_source="vibe_code" 를 주입해서
+#    - chat/completions 에 공식 Vibe CLI 와 같은 metadata(call_source="vibe_code" 등)
+#      와 User-Agent 를 넣어서
 #      사용량이 월 $15 API 크레딧이 아니라 월 $150 Vibe & Studio 칸에서 차감된다
 #    - 일부 클라이언트(grok CLI 등)는 Mistral의 content 파트 배열을 못 받아들이면
 #      base URL 을 http://127.0.0.1:8788/openai/v1 로 — 응답을 표준 문자열 형태로
