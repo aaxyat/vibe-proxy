@@ -80,11 +80,12 @@ No key in the request? The proxy attaches the one you stored. Bring your own `Au
 | Command | What it does |
 |---|---|
 | `vibe-proxy install` | install as a systemd **user** service and start it (boot-persistent). Safe to re-run: an existing install keeps its `--host`/`--port`, and the service restarts on the new binary |
-| `vibe-proxy update` | self-update from the latest GitHub release and restart the service (`--check` only reports) |
+| `vibe-proxy update` | self-update from the latest GitHub release and restart the service |
 | `vibe-proxy on` / `off` | start / stop the service |
 | `vibe-proxy state` | full state: version, service, memory, listener, key, paths, last log lines |
 | `vibe-proxy login` | store your Vibe API key (`~/.config/vibe-proxy/key`, mode 600) |
-| `vibe-proxy uninstall` | remove the service (`--purge` also deletes the stored key, config dir and the binary itself) |
+| `vibe-proxy uninstall` | remove the service (keeps your key and the binary) |
+| `vibe-proxy purge` | remove everything: service, key, config dir and the binary itself |
 | `vibe-proxy run` | run in the foreground (what systemd runs; also the default action) |
 
 Updating: re-run the install command (the one-liner above) — it replaces the binary atomically, keeps your key and settings, and restarts the service. `vibe-proxy update` does the same without the shell.

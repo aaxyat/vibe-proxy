@@ -10,12 +10,13 @@
 //!
 //! 명령:
 //!   vibe-proxy run [--host H] [--port P]   프록시 실행(기본 동작)
-//!   vibe-proxy install [--host H] [--port P] [--no-start]
+//!   vibe-proxy install [--host H] [--port P]
 //!                                          systemd user 서비스로 설치+시작
-//!   vibe-proxy on / off / status           서비스 켜기·끄기·상태
+//!   vibe-proxy update                       GitHub latest 릴리스로 자기 자신 교체
+//!   vibe-proxy on / off / state            서비스 켜기·끄기·종합 상태
 //!   vibe-proxy login [--key KEY]           Vibe API 키 저장(클라이언트가 키를
 //!                                          안 보낼 때 프록시가 대신 넣음)
-//!   vibe-proxy uninstall [--purge]        서비스 제거(--purge면 키도 삭제)
+//!   vibe-proxy uninstall / purge           uninstall=서비스만, purge=전부(키·설정·바이너리)
 //!   vibe-proxy help / version
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -108,7 +109,8 @@ fn main() {
     match args.first().map(String::as_str) {
         None | Some("run") => run_proxy(if args.is_empty() { &[] } else { &args[1..] }),
         Some("install") => cmd_install(&args[1..]),
-        Some("uninstall") => cmd_uninstall(&args[1..]),
+        Some("uninstall") => cmd_uninstall(),
+        Some("purge") => cmd_purge(),
         Some("update") => cmd_update(&args[1..]),
         Some("on") => cmd_on(),
         Some("off") => cmd_off(),
@@ -132,23 +134,20 @@ fn print_usage() {
     println!(
         "vibe-proxy {} — route Mistral API usage to your Vibe & Studio quota
 
-USAGE
-    vibe-proxy run    [--host HOST] [--port PORT]   run the proxy (default)
-    vibe-proxy install [--host HOST] [--port PORT] [--no-start]
-                                                    install as a systemd user service
-                                                    (re-run keeps your existing host/port)
-    vibe-proxy update [--check]                     self-update from GitHub releases
-    vibe-proxy on | off | state                     service control and full state
-    vibe-proxy login [--key KEY]                    store your Vibe API key
-    vibe-proxy uninstall [--purge]                  remove the service (and key, config,
-                                                    binary with --purge)
+  vibe-proxy            run the proxy in the foreground
+  vibe-proxy install    install and start the systemd service (safe to re-run)
+  vibe-proxy update     update to the latest release and restart the service
+  vibe-proxy state      show version, service, memory, listener, key
+  vibe-proxy on         start the service
+  vibe-proxy off        stop the service
+  vibe-proxy login      store your Mistral Vibe API key
+  vibe-proxy uninstall  remove the service (keeps your key)
+  vibe-proxy purge      remove everything: service, key, config, binary
 
-ENV
-    PORT                 listen port (default 8788)
-    VIBE_PROXY_HOST      bind address (default 127.0.0.1)
-    VIBE_PROXY_UPSTREAM  upstream origin (default https://api.mistral.ai)
-    VIBE_PROXY_KEY_FILE  key file (default ~/.config/vibe-proxy/key)",
-    VERSION
+options  --host / --port   install and run only (default 127.0.0.1:8788)
+         --key             login only (omit to type it, hidden)
+env      PORT · VIBE_PROXY_HOST · VIBE_PROXY_UPSTREAM · VIBE_PROXY_KEY_FILE",
+        VERSION
     );
 }
 
@@ -162,10 +161,6 @@ fn flag_value(args: &[String], name: &str) -> Option<String> {
         i += 1;
     }
     None
-}
-
-fn has_flag(args: &[String], name: &str) -> bool {
-    args.iter().any(|a| a == name)
 }
 
 // ---------------------------------------------------------------------------
@@ -247,7 +242,6 @@ fn cmd_install(args: &[String]) {
     let port = flag_value(args, "--port")
         .or_else(|| existing_unit.as_deref().and_then(|t| unit_env(t, "PORT")))
         .unwrap_or_else(|| "8788".into());
-    let no_start = has_flag(args, "--no-start");
 
     let exe = binary_path();
     let unit = format!(
@@ -281,18 +275,14 @@ fn cmd_install(args: &[String]) {
         std::process::exit(1);
     }
     let _ = systemctl(&["--user", "enable", SERVICE_NAME]);
-    if no_start {
-        println!("✓ service enabled (start later with: vibe-proxy on)");
-    } else {
-        match systemctl(&["--user", "restart", SERVICE_NAME]) {
-            Some(o) if o.status.success() => println!("✓ service installed and started"),
-            Some(o) => {
-                eprintln!("⚠ service start failed: {}", String::from_utf8_lossy(&o.stderr).trim());
-                eprintln!("  hint: headless/SSH 세션이면 user bus 경로를 확인할 것:");
-                eprintln!("        export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{}/bus", libc_uid());
-            }
-            None => {}
+    match systemctl(&["--user", "restart", SERVICE_NAME]) {
+        Some(o) if o.status.success() => println!("✓ service installed and started"),
+        Some(o) => {
+            eprintln!("⚠ service start failed: {}", String::from_utf8_lossy(&o.stderr).trim());
+            eprintln!("  hint: headless/SSH 세션이면 user bus 경로를 확인할 것:");
+            eprintln!("        export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{}/bus", libc_uid());
         }
+        None => {}
     }
     println!();
     if load_key().is_some() {
@@ -305,22 +295,26 @@ fn cmd_install(args: &[String]) {
     );
 }
 
-fn cmd_uninstall(args: &[String]) {
+/// 서비스만 제거(키·바이너리 유지).
+fn cmd_uninstall() {
+    let _ = systemctl(&["--user", "disable", "--now", SERVICE_NAME]);
+    let _ = systemctl(&["--user", "daemon-reload"]);
+    let _ = std::fs::remove_file(unit_path());
+    println!("✓ service removed (key kept — vibe-proxy purge removes everything)");
+}
+
+/// 전부 제거: 서비스·키·설정·바이너리.
+fn cmd_purge() {
     let _ = systemctl(&["--user", "disable", "--now", SERVICE_NAME]);
     let _ = systemctl(&["--user", "daemon-reload"]);
     let _ = std::fs::remove_file(unit_path());
     println!("✓ service removed");
-    if has_flag(args, "--purge") {
-        let _ = std::fs::remove_dir_all(config_dir());
-        println!("✓ stored key and config removed");
-        // 바이너리 자체도 제거(스크립트 설치 사용자의 완전한 제거)
-        if let Ok(exe) = std::env::current_exe() {
-            if std::fs::remove_file(&exe).is_ok() {
-                println!("✓ binary removed ({})", exe.display());
-            }
+    let _ = std::fs::remove_dir_all(config_dir());
+    println!("✓ key and config removed");
+    if let Ok(exe) = std::env::current_exe() {
+        if std::fs::remove_file(&exe).is_ok() {
+            println!("✓ binary removed ({})", exe.display());
         }
-    } else if key_file_path().exists() {
-        println!("  (stored key kept — use --purge to delete it, the config dir and the binary too)");
     }
 }
 
@@ -338,10 +332,6 @@ fn cmd_off() {
         Some(o) => eprintln!("failed: {}", String::from_utf8_lossy(&o.stderr).trim()),
         None => eprintln!("systemctl not available — is vibe-proxy installed? (vibe-proxy install)"),
     }
-}
-
-fn cmd_status() {
-    cmd_state();
 }
 
 /// 종합 상태: 버전·서비스·메모리·리슨·키·경로·최근 로그.
@@ -580,8 +570,7 @@ fn read_body_full(
     Ok(body)
 }
 
-fn cmd_update(args: &[String]) {
-    let check_only = has_flag(args, "--check");
+fn cmd_update(_args: &[String]) {
     println!("current  : {}", VERSION);
     let latest = match http_get(&format!("https://api.github.com/repos/{}/releases/latest", REPO)) {
         Ok((200, body)) => serde_json::from_slice::<serde_json::Value>(&body)
@@ -610,10 +599,6 @@ fn cmd_update(args: &[String]) {
     println!("latest   : {}", latest_ver);
     if latest_ver == VERSION {
         println!("✓ already up to date");
-        return;
-    }
-    if check_only {
-        println!("run `vibe-proxy update` to install");
         return;
     }
     let asset = match asset_name() {
