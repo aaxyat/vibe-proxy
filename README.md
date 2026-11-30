@@ -121,7 +121,7 @@ No async runtime, no web framework — `std` synchronous sockets, `rustls`, `ser
 
 | | |
 |---|---|
-| idle memory (systemd cgroup) | **0.4 MB** (peak 1.8 MB during a request) |
+| memory (systemd cgroup) | **0.4 MB** idle at start · ≈ 1.6 MB after traffic · 2.8 MB peak measured under streaming requests |
 | binary size | ~1.5 MB |
 | idle threads | 1 |
 | dependencies | 3 crates |
