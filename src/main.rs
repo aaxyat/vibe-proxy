@@ -2666,14 +2666,19 @@ mod tty {
         fn isatty(fd: i32) -> i32;
     }
 
-    // ICANON 과 TCSANOW 은 Linux 와 macOS 의 값이 다르다(ECHO 0x8 · ISIG 0x1 · IXON 0x400 은 같다)
+    // ICANON·TCSANOW 은 OS 마다 값이 다르고, tcflag_t 자체가 Linux=u32 / macOS=u64 라
+    // 마스크 상수의 타입도 함께 맞춘다(ECHO 0x8 · ISIG 0x1 · IXON 0x400 은 값이 같다)
     #[cfg(target_os = "macos")]
-    const ICANON: u32 = 0x100;
+    type Tcflag = u64;
     #[cfg(not(target_os = "macos"))]
-    const ICANON: u32 = 0x2;
-    const ECHO: u32 = 0x8;
-    const ISIG: u32 = 0x1;
-    const IXON: u32 = 0x400;
+    type Tcflag = u32;
+    #[cfg(target_os = "macos")]
+    const ICANON: Tcflag = 0x100;
+    #[cfg(not(target_os = "macos"))]
+    const ICANON: Tcflag = 0x2;
+    const ECHO: Tcflag = 0x8;
+    const ISIG: Tcflag = 0x1;
+    const IXON: Tcflag = 0x400;
     #[cfg(target_os = "macos")]
     const TCSANOW: i32 = 1;
     #[cfg(not(target_os = "macos"))]
