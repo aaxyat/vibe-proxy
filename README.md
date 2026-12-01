@@ -94,7 +94,7 @@ claude
 | `vibe-proxy on` / `off` | start / stop the service. **`off` also puts every agent that `provider` configured back on its previous provider** (Claude Code → its old `ANTHROPIC_BASE_URL`, OpenCode → its old default model, …); `on` switches them back to vibe-proxy. `uninstall`/`purge` restore too |
 | `vibe-proxy state` | full state: version, service, memory, listener, key, paths, last log lines |
 | `vibe-proxy login` | store your Vibe API key (`~/.config/vibe-proxy/key`, mode 600) |
-| `vibe-proxy provider` | **set up your agents**: detects Claude Code, Codex, OpenCode, pi, Goose, Hermes, OpenClaw and DSH on this machine, lists the Mistral models **with the reasoning levels each one accepts** (probed once, cached), lets you arrow-pick a model and a level, and writes each agent's config (previous file kept as `.bak-vibe-proxy-<timestamp>`). `provider list` prints the table without the menu, `provider <agent> <model> [level]` sets one directly, `provider refresh` re-probes |
+| `vibe-proxy provider` | **set up your agents**: detects Claude Code, Codex, OpenCode, pi, Goose, Hermes, OpenClaw and DSH on this machine, lists the Mistral models **with the reasoning levels each one accepts** (probed once, cached), lets you arrow-pick a model, and writes each agent's config (previous file kept as `.bak-vibe-proxy-<timestamp>`). Every level the model accepts is written as OpenCode `variants` / pi `thinkingLevelMap`, so you switch level inside the agent. OpenCode **accumulates models** — pick several and they all stay listed in its model picker. `provider list` prints the table without the menu, `provider <agent> <model> [level]` sets one directly, `provider refresh` re-probes |
 | `vibe-proxy uninstall` | remove the service (keeps your key and the binary) |
 | `vibe-proxy purge` | remove everything: service, key, config dir and the binary itself |
 | `vibe-proxy run` | run in the foreground (what systemd runs; also the default action) |
@@ -195,7 +195,7 @@ The menu lists the agents it found on the machine (directory **or** binary on `P
 |---|---|---|
 | Claude Code | `~/.claude/settings.json` | `model`, `env.ANTHROPIC_BASE_URL` = `…/claude`, `ANTHROPIC_API_KEY` + `ANTHROPIC_AUTH_TOKEN` (both, so a leftover z.ai token never wins), `ANTHROPIC_MODEL` |
 | Codex CLI | `~/.codex/config.toml` | `model`, `model_provider = "vibe-proxy"`, `[model_providers.vibe-proxy]` with `base_url = …/codex/v1`, `wire_api = "responses"` |
-| OpenCode | `~/.config/opencode/opencode.json` (JSONC kept byte-for-byte around the edit) | `provider.vibe-proxy` (`@ai-sdk/openai-compatible`, `…/openai/v1`), top-level `model = "vibe-proxy/<id>"`; `reasoning: true`, one `variants` entry per reasoning level (OpenCode shows them as `model#low` / `model#max`), `limit`/`modalities` from the model cache |
+| OpenCode | `~/.config/opencode/opencode.json` (JSONC kept byte-for-byte around the edit) | `provider.vibe-proxy` (`@ai-sdk/openai-compatible`, `…/openai/v1`), top-level `model = "vibe-proxy/<id>"`; `reasoning: true` and one `variants` entry per reasoning level (OpenCode shows them as `model#low` / `model#max`), `limit`/`modalities` from the model cache. Applying another model **adds** it to `models` instead of replacing them, so the agent's model picker lists everything you configured |
 | pi | `~/.pi/agent/models.json`, `settings.json` | provider `vibe-proxy` (`api: openai-completions`), `defaultProvider`/`defaultModel` |
 | Goose | `~/.config/goose/config.yaml` | `GOOSE_PROVIDER: openai`, `GOOSE_MODEL`, `openai.OPENAI_HOST` (host-only, Goose appends `/v1/chat/completions`), `OPENAI_API_KEY` |
 | Hermes | `~/.hermes/config.yaml` | `model.default`, `provider: custom`, `base_url`, `api_key` |
@@ -222,7 +222,7 @@ Mistral doesn't publish which `reasoning_effort` values each model accepts, but 
 
 Right now that gives: `mistral-large-4-0` → `low medium high`, `mistral-medium`/`small`/`magistral` and the `vibe-cli` models → `none high`, `zai-glm-5-3` → `low high max`, `glm-5-2`/`deepseek-v4-1` → the full `none … max`, `codestral`/`ministral` → none.
 
-The model list shows these next to each model, and when the model has more than one level a third screen asks which to use (arrow keys, default = highest, first entry = *upstream default*). The choice is written where the agent can express it — OpenCode `variants` (one per level, pickable as `provider/model#level`) + `options.reasoningEffort`, pi `thinkingLevelMap`, DSH `reasoningEfforts` + `reasoningEffort`, Codex `model_reasoning_effort` — and for Claude Code, which cannot send one, it is stored in the cache as the model's default and injected by the `/claude` route. Context window and vision from the same cache go into OpenCode's `limit`/`modalities` and pi's `contextWindow`/`input`.
+The model list shows these next to each model, and picking a model applies it right away — no separate level screen. Every level the model accepts is written where the agent can express it: OpenCode `variants` (one per level, pickable inside the agent as `provider/model#level`), pi `thinkingLevelMap`, DSH `reasoningEfforts`; Codex keeps its `model_reasoning_effort` and Claude Code, which cannot send one, gets the level stored in the cache as the model's default and injected by the `/claude` route. On OpenCode, applying another model **adds** it to `provider.vibe-proxy.models` (existing entries stay), so its in-agent model picker can switch between several Mistral models. Context window and vision from the same cache go into OpenCode's `limit`/`modalities` and pi's `contextWindow`/`input`.
 
 ## Does it work?
 
@@ -275,9 +275,11 @@ vibe-proxy login
 #      (claude-* 모델명은 mistral-large-4-0, haiku 계열은 mistral-medium-latest 로)
 # 4) 에이전트 설정은 메뉴 하나로: vibe-proxy provider
 #    - Claude Code·Codex·OpenCode·pi·Goose·Hermes·OpenClaw·DSH 를 자동 감지,
-#      화살표로 에이전트 → 모델 → reasoning level 을 고르면 해당 에이전트 설정 파일에 바로 적용
+#      화살표로 에이전트 → 모델을 고르면 해당 에이전트 설정 파일에 바로 적용
 #      (기존 파일은 .bak-vibe-proxy-<시각> 으로 남김)
-#    - 모델마다 받는 reasoning level 은 자동으로 프로브해 목록 옆에 보여 준다
+#    - 모델마다 받는 reasoning level 은 자동으로 프로브해 목록 옆에 보여 주고,
+#      전부 variants/thinkingLevelMap 으로 기록 — 레벨은 에이전트 안에서 고른다
+#    - OpenCode 는 모델이 누적된다 — 여러 모델을 고르면 에이전트 모델 피커에 전부 뜬다
 #      (캐시: ~/.config/vibe-proxy/models.json, 7일마다 또는 `vibe-proxy provider refresh`)
 #    - 원래 provider 로 돌아가기: `vibe-proxy off` 는 서비스를 끄면서 vibe-proxy 가
 #      설정한 에이전트를 원래대로 되돌리고, `vibe-proxy on` 이 다시 적용한다

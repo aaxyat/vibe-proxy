@@ -45,7 +45,10 @@
 //!                                          안 보낼 때 프록시가 대신 넣음)
 //!   vibe-proxy provider [list|<agent> <model>]
 //!                                          설치된 에이전트 감지 + 화살표 메뉴로
-//!                                          모델·reasoning level 을 골라 에이전트 설정에 적용
+//!                                          모델을 골라 에이전트 설정에 적용.
+//!                                          지원 reasoning level 은 전부 variants 로
+//!                                          기록해 에이전트 안에서 고르게 한다(OpenCode 는
+//!                                          모델이 누적 — 여러 모델을 등록해 둘 수 있다)
 //!   vibe-proxy uninstall / purge           uninstall=서비스만, purge=전부(키·설정·바이너리)
 //!   vibe-proxy help / version
 
@@ -1218,6 +1221,15 @@ fn jsonc_get_string(text: &str, path: &[&str]) -> Option<String> {
         .map(str::to_string)
 }
 
+/// path 위치의 객체를 Map 으로. 없거나 객체가 아니면 None.
+fn jsonc_get_object(text: &str, path: &[&str]) -> Option<Map<String, Value>> {
+    let m = jsonc_find(text, path)?;
+    serde_json::from_slice::<Value>(text.as_bytes()[m.value_start..m.value_end].as_ref())
+        .ok()?
+        .as_object()
+        .cloned()
+}
+
 /// JSONC 텍스트에서 path 위치의 값을 new_value(원문 그대로)로 바꾼다. 없으면
 /// 해당 객체에 멤버로 넣는다(중간 객체가 없으면 빈 객체로 만든다). 루트가 객체가 아니면 None.
 fn jsonc_set(text: &str, path: &[&str], new_value: &str) -> Option<String> {
@@ -1609,18 +1621,29 @@ fn apply_agent(home: &Path, id: &str, s: &Setup) -> std::io::Result<Vec<Written>
                 t if t.trim().is_empty() => "{\n}\n".to_string(),
                 t => t,
             };
-            let mut provider = json!({
-                "npm": "@ai-sdk/openai-compatible",
-                "name": "vibe-proxy (Mistral Vibe)",
-                "options": { "baseURL": agent_base(id, base) },
-                "models": { model: { "name": format!("{} (vibe-proxy)", model) } }
-            });
+            // 이미 적혀 있는 provider.vibe-proxy 를 읽는다 — 모델 목록은 통째로 새로 쓰지
+            // 않고 누적한다(에이전트 내부 모델 피커에서 여러 모델을 고를 수 있게).
+            let mut provider = jsonc_get_object(&text, &["provider", "vibe-proxy"])
+                .unwrap_or_else(|| {
+                    json!({
+                        "npm": "@ai-sdk/openai-compatible",
+                        "name": "vibe-proxy (Mistral Vibe)",
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone()
+                });
+            provider["npm"] = json!("@ai-sdk/openai-compatible");
+            provider["name"] = json!("vibe-proxy (Mistral Vibe)");
+            let options = object_mut(&mut provider, "options");
+            options.insert("baseURL".into(), json!(agent_base(id, base)));
             if let Some(k) = key {
-                provider["options"]["apiKey"] = json!(k);
+                options.insert("apiKey".into(), json!(k));
             }
+            let models = object_mut(&mut provider, "models");
             // OpenCode 모델 항목은 additionalProperties: false — 스키마의 키만 쓴다.
             // reasoning 은 bool, 선택지는 variants(피커에 provider/model:variant 로 뜬다).
-            let entry = &mut provider["models"][model];
+            let entry = models.entry(model.to_string()).or_insert_with(|| json!({ "name": format!("{} (vibe-proxy)", model) }));
             if let Some(c) = s.model.context {
                 entry["limit"] = json!({ "context": c });
             }
@@ -1630,9 +1653,7 @@ fn apply_agent(home: &Path, id: &str, s: &Setup) -> std::io::Result<Vec<Written>
                 let variants: Map<String, Value> = levels.iter().map(|l| (l.clone(), json!({ "reasoningEffort": l }))).collect();
                 entry["variants"] = Value::Object(variants);
             }
-            if let Some(l) = level {
-                entry["options"] = json!({ "reasoningEffort": l });
-            }
+            entry.as_object_mut().unwrap().remove("options"); // 기본 effort 는 프록시가 넣는다
             let entry = serde_json::to_string_pretty(&provider).map_err(|e| invalid(format!("{}", e)))?;
             // 들여쓰기 4 로 다시 맞춘다(루트의 provider 객체 안)
             let entry = entry.lines().enumerate().map(|(n, l)| if n == 0 { l.to_string() } else { format!("  {}", l) }).collect::<Vec<_>>().join("\n");
@@ -2820,11 +2841,6 @@ enum View {
         sel: usize,
         filter: String,
     },
-    Levels {
-        agent: usize,
-        model: usize,
-        sel: usize,
-    },
 }
 
 fn print_written(w: &Written, home: &Path) {
@@ -2876,13 +2892,7 @@ fn levels_label(m: &ModelInfo) -> String {
     }
 }
 
-/// 레벨 선택 화면의 항목: 첫째는 "(upstream default)", 뒤는 지원 effort.
-fn level_options(m: &ModelInfo) -> Vec<String> {
-    let mut v = vec!["(upstream default)".to_string()];
-    v.extend(m.reasoning.iter().cloned());
-    v
-}
-
+#[allow(dead_code)]
 fn context_label(m: &ModelInfo) -> String {
     match m.context {
         Some(c) => format!("context {}", c),
@@ -2929,14 +2939,14 @@ fn provider_list(home: &Path, base: &str) {
                 })
                 .collect();
             println!("models   : {}", line.join(", "));
-            println!("           (parentheses = reasoning efforts the model accepts; * = the level vibe-proxy injects)");
+            println!("           (parentheses = reasoning levels the model accepts; * = the default the proxy injects)");
         }
         Err(e) => println!("models   : unavailable — {}", e),
     }
-    println!("set one  : vibe-proxy provider <agent> <model> [level]    menu: vibe-proxy provider    re-probe: vibe-proxy provider refresh");
+    println!("set one  : vibe-proxy provider <agent> <model>    menu: vibe-proxy provider    re-probe: vibe-proxy provider refresh");
 }
 
-/// 메뉴: 에이전트 목록 → 모델 목록(타이핑으로 필터) → reasoning level → 적용. q/Esc/Ctrl-C 로 나간다.
+/// 메뉴: 에이전트 목록 → 모델 목록(타이핑으로 필터) → 적용. q/Esc/Ctrl-C 로 나간다.
 fn provider_tui(home: &Path, base: &str, refresh: bool) {
     let key = load_key();
     let mut screen = Screen { drawn: 0 };
@@ -3051,42 +3061,10 @@ fn provider_tui(home: &Path, base: &str, refresh: bool) {
                     Key::Back => view = View::Agents { sel: *agent, note: None },
                     Key::Quit => break,
                     Key::Enter if len > 0 => {
+                        // 모델을 고르면 level 화면 없이 바로 적용한다 — 모델 목록에는
+                        // 모든 reasoning level 이 variants 로 들어가 에이전트 안에서 고를 수 있다.
                         let i = list[*sel];
-                        if models[i].reasoning.is_empty() {
-                            let note = apply_and_note(home, &rows, *agent, &models[i], None, &base, key.as_deref());
-                            view = View::Agents { sel: *agent, note: Some(note) };
-                        } else {
-                            view = View::Levels { agent: *agent, model: i, sel: models[i].reasoning.len() };
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            View::Levels { agent, model, sel } => {
-                let (_, name, ..) = rows[*agent];
-                let m = &models[*model];
-                let opts = level_options(m);
-                let mut lines = vec![format!(
-                    " vibe-proxy provider › {} › {} — reasoning level",
-                    name, m.id
-                )];
-                lines.push(format!("   {} · {} · {}", m.name, context_label(m), if m.vision { "vision" } else { "text only" }));
-                lines.push(String::new());
-                for (n, o) in opts.iter().enumerate() {
-                    let cursor = if n == *sel { "›" } else { " " };
-                    lines.push(format!("   {} {}", cursor, o));
-                }
-                lines.push(String::new());
-                lines.push("  ↑/↓ move   Enter set   Esc back".to_string());
-                screen.draw(&lines);
-                match read_key() {
-                    Key::Up => *sel = (*sel + opts.len() - 1) % opts.len(),
-                    Key::Down => *sel = (*sel + 1) % opts.len(),
-                    Key::Back => view = View::Models { agent: *agent, sel: 0, filter: String::new() },
-                    Key::Quit => break,
-                    Key::Enter => {
-                        let level = if *sel == 0 { None } else { Some(opts[*sel].as_str()) };
-                        let note = apply_and_note(home, &rows, *agent, m, level, &base, key.as_deref());
+                        let note = apply_and_note(home, &rows, *agent, &models[i], None, &base, key.as_deref());
                         view = View::Agents { sel: *agent, note: Some(note) };
                     }
                     _ => {}
@@ -5752,8 +5730,9 @@ mod provider_tests {
         });
     }
 
-    /// reasoning level 까지 골랐을 때: OpenCode·pi·DSH·Codex 설정에 effort 가 들어가고,
+    /// reasoning level 을 골랐을 때: pi·DSH·Codex 설정에 effort 가 들어가고,
     /// Claude Code 는 설정 대신 캐시에 기록해 /claude 라우트가 주입하게 한다.
+    /// OpenCode 는 level 화면이 없다 — 모델에 모든 variants 를 넣고 기본 effort 는 프록시가 넣는다.
     #[test]
     fn apply_with_a_reasoning_level() {
         let home = tmp_home("levels");
@@ -5765,13 +5744,16 @@ mod provider_tests {
             for (id, _, _) in AGENTS {
                 apply_agent(&home, id, &setup(&m, base, Some("k:1"), Some("high"))).unwrap_or_else(|e| panic!("{}: {}", id, e));
             }
-            let ocj = jsonc_get_string(&ocj_raw(&home), &["provider", "vibe-proxy", "models", "mistral-large-4-0", "options", "reasoningEffort"]);
-            assert_eq!(ocj.as_deref(), Some("high"));
             let oc_raw = ocj_raw(&home);
             assert!(oc_raw.contains("\"variants\": {") && oc_raw.contains("\"high\": {") && oc_raw.contains("\"reasoningEffort\": \"high\""));
             assert!(oc_raw.contains("\"reasoning\": true") && !oc_raw.contains("capabilities"));
             assert!(oc_raw.contains("\"limit\": {") && oc_raw.contains("\"context\": 1048576"));
             assert!(oc_raw.contains("\"modalities\": {") && oc_raw.contains("\"image\""));
+            // 모델 entry 에 options(굳은 기본 effort)를 남기지 않는다 — variants 로 충분
+            let ocj: Value = jsonc_find(&oc_raw, &["provider", "vibe-proxy", "models", "mistral-large-4-0"])
+                .and_then(|m| serde_json::from_slice::<Value>(oc_raw.as_bytes()[m.value_start..m.value_end].as_ref()).ok())
+                .unwrap();
+            assert!(ocj.get("options").is_none(), "{}", oc_raw);
             let pm: Value = serde_json::from_slice(&std::fs::read(pi_models(&home)).unwrap()).unwrap();
             let pme = &pm["providers"]["vibe-proxy"]["models"][0];
             assert_eq!(pme["reasoning"], true);
@@ -5796,6 +5778,40 @@ mod provider_tests {
             // 'none' 을 고르면 DSH 에는 off 로 간다
             apply_agent(&home, "dsh", &setup(&m, base, None, Some("none"))).unwrap();
             assert!(std::fs::read_to_string(home.join(".dsh/profiles/web/cordis.patch.yml")).unwrap().contains("    reasoningEffort: off\n"));
+            std::fs::remove_dir_all(&home).ok();
+        });
+    }
+
+    /// OpenCode 는 모델을 누적 적용한다 — 여러 모델을 고르면 provider.vibe-proxy.models 에
+    /// 전부 남아 에이전트 내부 피커(provider/model#variant)에서 고를 수 있다.
+    #[test]
+    fn opencode_models_accumulate_and_variants_carry_all_levels() {
+        let home = tmp_home("accumulate");
+        let base = "http://127.0.0.1:8788";
+        with_xdg(&home, || {
+            let a = info("mistral-large-4-0");
+            let b = ModelInfo { reasoning: vec!["none".into(), "high".into()], ..info("mistral-medium-latest") };
+            apply_agent(&home, "opencode", &setup(&a, base, Some("k:1"), None)).unwrap();
+            apply_agent(&home, "opencode", &setup(&b, base, Some("k:1"), None)).unwrap();
+            let raw = ocj_raw(&home);
+            let get = |m: &str| {
+                jsonc_find(&raw, &["provider", "vibe-proxy", "models", m])
+                    .and_then(|x| serde_json::from_slice::<Value>(raw.as_bytes()[x.value_start..x.value_end].as_ref()).ok())
+                    .unwrap()
+            };
+            // 둘 다 남는다
+            assert!(get("mistral-large-4-0").get("variants").is_some());
+            assert!(get("mistral-medium-latest").get("variants").is_some());
+            // variants 는 각 모델이 받는 level 전부
+            let va = get("mistral-large-4-0")["variants"].as_object().unwrap().clone();
+            assert_eq!(va.keys().map(String::as_str).collect::<Vec<_>>(), ["none", "low", "high"]);
+            let vb = get("mistral-medium-latest")["variants"].as_object().unwrap().clone();
+            assert_eq!(vb.keys().map(String::as_str).collect::<Vec<_>>(), ["none", "high"]);
+            // 기본 모델은 마지막에 고른 것
+            assert_eq!(jsonc_get_string(&raw, &["model"]).as_deref(), Some("vibe-proxy/mistral-medium-latest"));
+            // 이미 적힌 모델은 같은 내용으로 다시 써도 백업이 늘지 않는다(멱등)
+            apply_agent(&home, "opencode", &setup(&a, base, Some("k:1"), None)).unwrap();
+            assert_eq!(backups(&home), 2);
             std::fs::remove_dir_all(&home).ok();
         });
     }
