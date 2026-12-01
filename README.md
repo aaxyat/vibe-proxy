@@ -96,7 +96,7 @@ claude
 | `vibe-proxy on` / `off` | start / stop the service. **`off` also puts every agent that `provider` configured back on its previous provider** (Claude Code → its old `ANTHROPIC_BASE_URL`, OpenCode → its old default model, …); `on` switches them back to vibe-proxy. `uninstall`/`purge` restore too |
 | `vibe-proxy state` | full state: version, service, memory, listener, key, paths, last log lines |
 | `vibe-proxy login` | store your Vibe API key (`~/.config/vibe-proxy/key`, mode 600) |
-| `vibe-proxy provider` | **set up your agents**: detects Claude Code, Codex, OpenCode, pi, Goose, Hermes, OpenClaw and DSH on this machine, lists the Mistral models **with the reasoning levels each one accepts** (probed once, cached), lets you arrow-pick a model, and writes each agent's config (previous file kept as `.bak-vibe-proxy-<timestamp>`). Every level the model accepts is written as OpenCode `variants` / pi `thinkingLevelMap`, so you switch level inside the agent. OpenCode **accumulates models** — pick several and they all stay listed in its model picker. `provider list` prints the table without the menu, `provider <agent> <model> [level]` sets one directly, `provider refresh` re-probes |
+| `vibe-proxy provider` | **set up your agents**: detects Claude Code, Codex, OpenCode, pi, Goose, Hermes, OpenClaw and DSH on this machine, lists the Mistral models **with the reasoning levels each one accepts** (probed once, cached), lets you arrow-pick a model, and writes each agent's config (previous file kept as `.bak-vibe-proxy-<timestamp>`). Every level the model accepts is written as OpenCode `variants` / pi `thinkingLevelMap` / DSH `reasoningEfforts` / Codex catalog levels, so you switch level inside the agent. **Models accumulate in every agent's model picker** — pick several and they all stay listed. `provider list` prints the table without the menu, `provider <agent> <model> [level]` sets one directly, `provider refresh` re-probes |
 | `vibe-proxy uninstall` | remove the service (keeps your key and the binary) |
 | `vibe-proxy purge` | remove everything: service, key, config dir and the binary itself |
 | `vibe-proxy run` | run in the foreground (what systemd runs; also the default action) |
@@ -195,20 +195,20 @@ The menu lists the agents it found on the machine (directory **or** binary on `P
 
 | Agent | File(s) written | What it sets |
 |---|---|---|
-| Claude Code | `~/.claude/settings.json` | `model`, `env.ANTHROPIC_BASE_URL` = `…/claude`, `ANTHROPIC_API_KEY` + `ANTHROPIC_AUTH_TOKEN` (both, so a leftover z.ai token never wins), `ANTHROPIC_MODEL` |
-| Codex CLI | `~/.codex/config.toml` | `model`, `model_provider = "vibe-proxy"`, `[model_providers.vibe-proxy]` with `base_url = …/codex/v1`, `wire_api = "responses"` |
+| Claude Code | `~/.claude/settings.json` | `model`, `env.ANTHROPIC_BASE_URL` = `…/claude`, `ANTHROPIC_API_KEY` + `ANTHROPIC_AUTH_TOKEN` (both, so a leftover z.ai token never wins), `ANTHROPIC_MODEL`; **models accumulate across the `/model` picker's alias slots** — `ANTHROPIC_DEFAULT_OPUS_MODEL` = latest, `_SONNET_MODEL` = the one before, `_HAIKU_MODEL` = the one before that (shorter lists fall back to the latest), each with a `…_NAME` display label |
+| Codex CLI | `~/.codex/config.toml`, `~/.codex/vibe-proxy-models.json` | `model`, `model_provider = "vibe-proxy"`, `[model_providers.vibe-proxy]` with `base_url = …/codex/v1`, `wire_api = "responses"`; **the models accumulate in a catalog file** (`model_catalog_json` points at it) so Codex's `/model` picker lists them with their reasoning levels — Codex's own bundled entries are merged in (`codex debug models`) so built-ins keep working |
 | OpenCode | `~/.config/opencode/opencode.json` (JSONC kept byte-for-byte around the edit) | `provider.vibe-proxy` (`@ai-sdk/openai-compatible`, `…/openai/v1`), top-level `model = "vibe-proxy/<id>"`; `reasoning: true` and one `variants` entry per reasoning level (OpenCode shows them as `model#low` / `model#max`), `limit`/`modalities` from the model cache. Applying another model **adds** it to `models` instead of replacing them, so the agent's model picker lists everything you configured |
-| pi | `~/.pi/agent/models.json`, `settings.json` | provider `vibe-proxy` (`api: openai-completions`), `defaultProvider`/`defaultModel` |
-| Goose | `~/.config/goose/config.yaml` | `GOOSE_PROVIDER: openai`, `GOOSE_MODEL`, `openai.OPENAI_HOST` (host-only, Goose appends `/v1/chat/completions`), `OPENAI_API_KEY` |
-| Hermes | `~/.hermes/config.yaml` | `model.default`, `provider: custom`, `base_url`, `api_key` |
-| OpenClaw | `~/.openclaw/openclaw.json` | `models.providers.vibe-proxy`, `agents.defaults.model.primary`, added to the `models` allowlist |
-| DSH | `~/.dsh/profiles/*/cordis.patch.yml` (every profile with an `llm-pi-ai` entry) | `providers.vibe-proxy` block, `agent-default-model` → `provider/model` |
+| pi | `~/.pi/agent/models.json`, `settings.json` | provider `vibe-proxy` (`api: openai-completions`), `defaultProvider`/`defaultModel`; **applying another model adds it to the provider's `models` array** (pi's `/model` picker lists them all) |
+| Goose | `~/.config/goose/config.yaml` | `GOOSE_PROVIDER: openai`, `GOOSE_MODEL`, `openai.OPENAI_HOST` (host-only, Goose appends `/v1/chat/completions`), `OPENAI_API_KEY`. Goose has no model-list field; its `/model` command fetches the list from the endpoint, which the proxy serves, so every model is pickable in-session |
+| Hermes | `~/.hermes/config.yaml` | `model.default`, `provider: custom`, `base_url`, `api_key`. Hermes discovers models from the endpoint at `/model` time; the config holds the default |
+| OpenClaw | `~/.openclaw/openclaw.json` | `models.providers.vibe-proxy`, `agents.defaults.model.primary`, added to the `models` allowlist; **applying another model adds it to the provider's `models` array and the allowlist** |
+| DSH | `~/.dsh/profiles/*/cordis.patch.yml` (every profile with an `llm-pi-ai` entry) | `providers.vibe-proxy` block, `agent-default-model` → `provider/model`; **applying another model adds it to the block's `models` list** (each with its `reasoningEfforts`) |
 
 Rules: the stored Vibe key is embedded where the agent refuses to run without one (Claude Code, pi, Goose, Hermes) and omitted where the proxy injects it anyway (Codex, DSH; OpenCode/OpenClaw get it only if one is stored). Existing files are edited in place — JSON via serde, TOML/YAML/DSH line-by-line, OpenCode's JSONC with a comment- and trailing-comma-aware scanner — so everything you had (other providers, projects, MCP servers, permissions) stays. A changed file is first copied to `<file>.bak-vibe-proxy-<UTC timestamp>`; re-running with the same model changes nothing and creates no new backup. Configs point at `http://127.0.0.1:8788` (or the `--host/--port` of your install).
 
 #### Switching back
 
-`vibe-proxy provider` remembers, per agent, what the selection keys pointed at *before* it touched them (`~/.config/vibe-proxy/agents.json`, mode 600): Claude Code's `model` + `env.ANTHROPIC_BASE_URL/API_KEY/AUTH_TOKEN/MODEL`, Codex `model`/`model_provider`/`model_reasoning_effort`, OpenCode's default `model`, pi's `defaultProvider`/`defaultModel`, Goose `GOOSE_PROVIDER`/`GOOSE_MODEL`, Hermes' `model.*`, OpenClaw's `agents.defaults.model.primary`, DSH's `agent-default-model`. Keys that didn't exist before are removed again; anything else you changed in the meantime is left alone (it's a key-level restore, not a file restore). The vibe-proxy provider entries stay in place so switching back is instant.
+`vibe-proxy provider` remembers, per agent, what the selection keys pointed at *before* it touched them (`~/.config/vibe-proxy/agents.json`, mode 600): Claude Code's `model` + `env.ANTHROPIC_BASE_URL/API_KEY/AUTH_TOKEN/MODEL` + the `ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU}_MODEL(_NAME)` picker slots, Codex `model`/`model_provider`/`model_reasoning_effort`/`model_catalog_json`, OpenCode's default `model`, pi's `defaultProvider`/`defaultModel`, Goose `GOOSE_PROVIDER`/`GOOSE_MODEL`, Hermes' `model.*`, OpenClaw's `agents.defaults.model.primary`, DSH's `agent-default-model`. Keys that didn't exist before are removed again; anything else you changed in the meantime is left alone (it's a key-level restore, not a file restore). The vibe-proxy provider entries — and the accumulated model lists they hold — stay in place so switching back is instant.
 
 ```
 vibe-proxy off                  # stop the proxy AND restore the agents it configured
@@ -224,7 +224,19 @@ Mistral doesn't publish which `reasoning_effort` values each model accepts, but 
 
 Right now that gives: `mistral-large-4-0` → `low medium high`, `mistral-medium`/`small`/`magistral` and the `vibe-cli` models → `none high`, `zai-glm-5-3` → `low high max`, `glm-5-2`/`deepseek-v4-1` → the full `none … max`, `codestral`/`ministral` → none.
 
-The model list shows these next to each model, and picking a model applies it right away — no separate level screen. Every level the model accepts is written where the agent can express it: OpenCode `variants` (one per level, pickable inside the agent as `provider/model#level`), pi `thinkingLevelMap`, DSH `reasoningEfforts`; Codex keeps its `model_reasoning_effort` and Claude Code, which cannot send one, gets the level stored in the cache as the model's default and injected by the `/claude` route. On OpenCode, applying another model **adds** it to `provider.vibe-proxy.models` (existing entries stay), so its in-agent model picker can switch between several Mistral models. Context window and vision from the same cache go into OpenCode's `limit`/`modalities` and pi's `contextWindow`/`input`.
+The model list shows these next to each model, and picking a model applies it right away — no separate level screen. Every level the model accepts is written where the agent can express it: OpenCode `variants` (one per level, pickable inside the agent as `provider/model#level`), pi `thinkingLevelMap`, DSH `reasoningEfforts`, Codex's catalog `supported_reasoning_levels`; Claude Code, which cannot send one, gets the level stored in the cache as the model's default and injected by the `/claude` route. Context window and vision from the same cache go into OpenCode's `limit`/`modalities`, pi's `contextWindow`/`input` and Codex's catalog `context_window`.
+
+#### Models accumulate per agent
+
+`vibe-proxy provider <agent> <model>` **adds** the model to the agent instead of replacing the last one — pick several and the agent's own model picker lists them all:
+
+- **OpenCode** — `provider.vibe-proxy.models` map grows (`provider/model#level` in the picker)
+- **pi / OpenClaw** — the provider's `models` array grows
+- **DSH** — the `vibe-proxy` block's `models` list grows (each entry keeps its `reasoningEfforts`)
+- **Codex** — `~/.codex/vibe-proxy-models.json` grows and `model_catalog_json` points at it; the `/model` picker lists your models (with reasoning levels) above Codex's bundled ones. Regenerated from `codex debug models` on every apply, so it tracks Codex upgrades; without a `codex` binary the catalog key is skipped and models still work by name
+- **Claude Code** — the `/model` picker's `opus` / `sonnet` / `haiku` rows are the slots: latest model → `opus`, the one before → `sonnet`, the one before that → `haiku` (shorter lists repeat the latest), each row labeled `… (vibe-proxy)`
+
+Goose and Hermes have no model-list field in their configs; their `/model` commands fetch the list from the provider endpoint, which the proxy serves, so every model is pickable there too. The last model you apply is the agent's default in every case.
 
 ## Does it work?
 
@@ -283,7 +295,8 @@ vibe-proxy login
 #      (기존 파일은 .bak-vibe-proxy-<시각> 으로 남김)
 #    - 모델마다 받는 reasoning level 은 자동으로 프로브해 목록 옆에 보여 주고,
 #      전부 variants/thinkingLevelMap 으로 기록 — 레벨은 에이전트 안에서 고른다
-#    - OpenCode 는 모델이 누적된다 — 여러 모델을 고르면 에이전트 모델 피커에 전부 뜬다
+#    - 모델은 모든 에이전트에 누적된다 — 여러 모델을 고르면 에이전트 모델 피커에 전부 뜬다
+#      (OpenCode models 맵, pi·OpenClaw 배열, DSH 목록, Codex 카탈로그, Claude Code 슬롯)
 #      (캐시: ~/.config/vibe-proxy/models.json, 7일마다 또는 `vibe-proxy provider refresh`)
 #    - 원래 provider 로 돌아가기: `vibe-proxy off` 는 서비스를 끄면서 vibe-proxy 가
 #      설정한 에이전트를 원래대로 되돌리고, `vibe-proxy on` 이 다시 적용한다

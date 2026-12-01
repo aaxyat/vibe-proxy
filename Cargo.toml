@@ -1,6 +1,6 @@
 [package]
 name = "vibe-proxy"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Route Mistral API usage to your Vibe & Studio monthly quota — a 0.4 MB RSS local proxy"
 license = "MIT"

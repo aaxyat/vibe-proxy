@@ -47,8 +47,11 @@
 //!                                          설치된 에이전트 감지 + 화살표 메뉴로
 //!                                          모델을 골라 에이전트 설정에 적용.
 //!                                          지원 reasoning level 은 전부 variants 로
-//!                                          기록해 에이전트 안에서 고르게 한다(OpenCode 는
-//!                                          모델이 누적 — 여러 모델을 등록해 둘 수 있다)
+//!                                          기록해 에이전트 안에서 고르게 한다.
+//!                                          모델은 누적된다 — 여러 모델을 등록해 두고
+//!                                          에이전트 내부 피커에서 고른다(OpenCode models,
+//!                                          pi·OpenClaw 배열, DSH 목록, Codex 카탈로그,
+//!                                          Claude Code opus/sonnet/haiku 슬롯)
 //!   vibe-proxy uninstall / purge           uninstall=서비스만, purge=전부(키·설정·바이너리)
 //!   vibe-proxy help / version
 
@@ -839,6 +842,10 @@ fn restore_stdin_echo() {
 // ---------------------------------------------------------------------------
 
 /// 지원 에이전트: (id, 표시 이름, base URL 뒤에 붙는 경로). 순서가 메뉴 순서다.
+/// 각 에이전트에 모델을 누적 적용한다 — 여러 모델을 등록하면 에이전트의 모델
+/// 피커에 전부 뜬다(OpenCode·pi·OpenClaw·DSH·Codex·Claude Code). goose·Hermes 는
+/// 설정에 모델 목록 필드가 없어 피커가 서버(/v1/models)에서 목록을 가져온다 —
+/// 프록시가 전체 목록을 제공하므로 누적과 같은 효과가 난다.
 const AGENTS: &[(&str, &str, &str)] = &[
     ("claude", "Claude Code", "/claude"), // Anthropic Messages API 번역 라우트
     ("codex", "Codex CLI", "/codex/v1"),  // OpenAI Responses API (Mistral 내장)
@@ -1058,6 +1065,21 @@ fn object_mut<'a>(obj: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<Str
         *e = Value::Object(Map::new());
     }
     e.as_object_mut().unwrap()
+}
+
+/// 객체 안의 배열을 얻는다(없거나 배열이 아니면 빈 배열로 교체).
+fn array_mut<'a>(obj: &'a mut Map<String, Value>, key: &str) -> &'a mut Vec<Value> {
+    let e = obj.entry(key.to_string()).or_insert_with(|| Value::Array(Vec::new()));
+    if !e.is_array() {
+        *e = Value::Array(Vec::new());
+    }
+    e.as_array_mut().unwrap()
+}
+
+/// 모델 배열 누적: 같은 id 의 엔트리는 빼고 끝에 넣는다(최신이 마지막).
+fn merge_by_id(arr: &mut Vec<Value>, id: &str, entry: Value) {
+    arr.retain(|m| m.get("id").and_then(Value::as_str) != Some(id));
+    arr.push(entry);
 }
 
 fn read_trimmed(path: &Path) -> String {
@@ -1551,6 +1573,100 @@ fn dsh_patch(text: &str, provider_block: &str, model: &str, effort: Option<&str>
 
 // ---- 에이전트별 적용·상태 ----------------------------------------------------------
 
+/// codex 모델 카탈로그 경로 — config.toml 과 같은 디렉터리(~/.codex/vibe-proxy-models.json).
+/// codex 의 /model 피커는 model_catalog_json 이 가리키는 이 파일의 항목을 나열한다.
+fn codex_catalog_path(home: &Path) -> PathBuf {
+    let dir = codex_config(home)
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| home.join(".codex"));
+    dir.join("vibe-proxy-models.json")
+}
+
+/// `codex debug models` — codex 가 번들로 든 카탈로그(실패하면 None).
+fn codex_bundled_catalog() -> Option<Value> {
+    let out = std::process::Command::new("codex")
+        .args(["debug", "models"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let v: Value = serde_json::from_slice(&out.stdout).ok()?;
+    let has = v.get("models").and_then(Value::as_array).map(|a| !a.is_empty()).unwrap_or(false);
+    has.then_some(v)
+}
+
+/// 카탈로그의 vibe-proxy 항목 하나. shell_type·model_messages(에이전트 프롬프트)는
+/// 번들 항목에서 가져온다 — 없으면 codex 가 프롬프트 없이 돌아가니 번들이 있을 때만 쓴다.
+fn codex_catalog_entry(m: &ModelInfo, tpl: &Value) -> Value {
+    let mut e = Map::new();
+    e.insert("slug".into(), json!(m.id));
+    e.insert("display_name".into(), json!(format!("{} (vibe-proxy)", m.name)));
+    e.insert("description".into(), json!("Mistral Vibe model served by vibe-proxy"));
+    if !m.reasoning.is_empty() {
+        e.insert("default_reasoning_level".into(), json!(m.reasoning.last()));
+    }
+    // codex 는 이 필드가 없으면 카탈로그 파싱을 거부한다 — 추론 없는 모델은 빈 배열
+    let levels: Vec<Value> = m
+        .reasoning
+        .iter()
+        .map(|l| json!({ "effort": l, "description": format!("{} reasoning", l) }))
+        .collect();
+    e.insert("supported_reasoning_levels".into(), Value::Array(levels));
+    e.insert("shell_type".into(), tpl.get("shell_type").cloned().unwrap_or(json!("unified_exec")));
+    e.insert("visibility".into(), json!("list"));
+    e.insert("supported_in_api".into(), json!(true));
+    e.insert("priority".into(), json!(0)); // 피커에서 번들(gpt-*)보다 위에
+    if let Some(c) = m.context {
+        e.insert("context_window".into(), json!(c));
+    }
+    e.insert("support_verbosity".into(), json!(false));
+    e.insert("truncation_policy".into(), json!({ "mode": "bytes", "limit": 10000 }));
+    e.insert("experimental_supported_tools".into(), json!([]));
+    e.insert("availability_nux".into(), Value::Null);
+    e.insert("upgrade".into(), Value::Null);
+    e.insert("default_verbosity".into(), Value::Null);
+    e.insert("apply_patch_tool_type".into(), Value::Null);
+    e.insert("model_messages".into(), tpl.get("model_messages").cloned().unwrap_or(json!({ "instructions_template": "" })));
+    e.insert("x_vibe_proxy".into(), json!(true)); // 다음 적용 때 우리 항목을 찾는 표시
+    Value::Object(e)
+}
+
+/// 카탈로그 병합: 번들 항목(codex debug models, 없으면 기존 파일의 것) + vibe-proxy 항목 누적.
+/// 번들 소스가 아예 없으면 None — model_catalog_json 을 안 쓰고 요청은 이름으로 그대로 간다.
+fn codex_merge_catalog(path: &Path, bundled: Option<&Value>, m: &ModelInfo) -> Option<Value> {
+    let existing = std::fs::read(path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let prev: Vec<Value> = existing
+        .as_ref()
+        .and_then(|v| v.get("models"))
+        .and_then(Value::as_array)
+        .map(|a| a.to_vec())
+        .unwrap_or_default();
+    let ours: Vec<Value> = prev
+        .iter()
+        .filter(|e| e.get("x_vibe_proxy").and_then(Value::as_bool) == Some(true))
+        .cloned()
+        .collect();
+    let bundled_models: Vec<Value> = match bundled {
+        Some(b) => b.get("models")?.as_array()?.clone(),
+        None => prev
+            .iter()
+            .filter(|e| e.get("x_vibe_proxy").and_then(Value::as_bool) != Some(true))
+            .cloned()
+            .collect(),
+    };
+    let tpl = bundled_models.first()?.clone();
+    let mut models = bundled_models;
+    for e in ours.into_iter().filter(|e| e.get("slug").and_then(Value::as_str) != Some(m.id.as_str())) {
+        models.push(e);
+    }
+    models.push(codex_catalog_entry(m, &tpl));
+    Some(json!({ "models": models }))
+}
+
 /// 적용 한 건의 입력: 고른 모델(캐시의 메타데이터 포함)·고른 reasoning level·base·키.
 struct Setup<'a> {
     model: &'a ModelInfo,
@@ -1579,6 +1695,63 @@ fn dsh_reasoning_efforts(levels: &[String]) -> String {
     out
 }
 
+/// DSH 모델 엔트리 한 건(줄 묶음, 끝 줄바꿈 없음).
+fn dsh_model_entry(model: &str, levels: &[String]) -> String {
+    let mut e = format!("          - id: {}\n            name: {} (vibe-proxy)", model, model);
+    if !levels.is_empty() {
+        e.push('\n');
+        e.push_str(dsh_reasoning_efforts(levels).trim_end_matches('\n'));
+        e.push_str("\n            compat:\n              supportsReasoningEffort: true\n              maxTokensField: max_tokens");
+    }
+    e
+}
+
+/// DSH vibe-proxy 블록 전체: 헤더 + 모델 엔트리들(누적 순서 그대로).
+fn dsh_block(base_url: &str, entries: &[String]) -> String {
+    let mut b = format!(
+        "      vibe-proxy:\n        displayName: vibe-proxy (Mistral Vibe)\n        api: openai-completions\n        baseURL: {}\n        retryPolicy:\n          mode: normal\n          maxRetries: 3\n        models:\n",
+        base_url
+    );
+    for e in entries {
+        b.push_str(e);
+        b.push('\n');
+    }
+    b
+}
+
+/// DSH 패치의 vibe-proxy 블록에서 이미 등록된 모델 엔트리(줄 묶음)들을 꺼낸다.
+fn dsh_existing_models(text: &str) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let Some(vstart) = lines.iter().position(|l| *l == "      vibe-proxy:") else {
+        return Vec::new();
+    };
+    let bend = (vstart + 1..lines.len())
+        .find(|&i| !lines[i].trim().is_empty() && yaml_indent(lines[i]) <= 6)
+        .unwrap_or(lines.len());
+    let Some(mstart) = (vstart..bend).position(|i| lines[i] == "        models:") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut i = mstart + 1;
+    while i < bend {
+        if lines[i].starts_with("          - id:") {
+            let mut chunk: Vec<&str> = vec![lines[i]];
+            i += 1;
+            while i < bend && !lines[i].starts_with("          - id:") {
+                chunk.push(lines[i]);
+                i += 1;
+            }
+            while chunk.last().map(|l| l.trim().is_empty()).unwrap_or(false) {
+                chunk.pop();
+            }
+            out.push(chunk.join("\n"));
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
 /// 에이전트에 모델(과 reasoning level)을 세팅한다. 쓴 파일 목록을 돌려준다.
 fn apply_agent(home: &Path, id: &str, s: &Setup) -> std::io::Result<Vec<Written>> {
     let (model, base, key, level) = (s.model.id.as_str(), s.base, s.key, s.level);
@@ -1598,11 +1771,59 @@ fn apply_agent(home: &Path, id: &str, s: &Setup) -> std::io::Result<Vec<Written>
             let mut obj = read_json_object(&claude_settings(home))?;
             obj.insert("model".into(), json!(model));
             let env = object_mut(&mut obj, "env");
+            // Claude Code 의 /model 피커는 opus·sonnet·haiku 별칭이다. 각 별칭이
+            // 어떤 모델로 풀리는지 ANTHROPIC_DEFAULT_*_MODEL 이 정하니, 적용한 모델을
+            // 슬롯에 누적해 피커에서 고를 수 있게 한다(최신 → opus, 그다음 → sonnet…).
+            let slots = [
+                "ANTHROPIC_MODEL",
+                "ANTHROPIC_DEFAULT_OPUS_MODEL",
+                "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+            ];
+            let ours = env
+                .get("ANTHROPIC_BASE_URL")
+                .and_then(Value::as_str)
+                .map(|u| u.trim_end_matches('/').ends_with("/claude"))
+                .unwrap_or(false);
+            let mut acc: Vec<String> = Vec::new();
+            if ours {
+                for s in slots {
+                    if let Some(m) = env.get(s).and_then(Value::as_str) {
+                        if !m.is_empty() && !acc.iter().any(|x| x == m) {
+                            acc.push(m.to_string());
+                        }
+                    }
+                }
+            }
+            acc.retain(|m| m != model);
+            acc.push(model.to_string());
+            let pick = |from_end: usize| {
+                acc.len()
+                    .checked_sub(1 + from_end)
+                    .and_then(|i| acc.get(i).cloned())
+                    .unwrap_or_else(|| model.to_string())
+            };
             env.insert("ANTHROPIC_BASE_URL".into(), json!(agent_base(id, base)));
-            env.insert("ANTHROPIC_MODEL".into(), json!(model));
+            env.insert("ANTHROPIC_MODEL".into(), json!(pick(0)));
             // AUTH_TOKEN 이 남아 있으면 AUTH_TOKEN 이 우선이라 바꿔치운다
             env.insert("ANTHROPIC_API_KEY".into(), json!(k));
             env.insert("ANTHROPIC_AUTH_TOKEN".into(), json!(k));
+            let display = |id: &str| {
+                let name = cached_model(id)
+                    .map(|c| c.name)
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| id.to_string());
+                format!("{} (vibe-proxy)", name)
+            };
+            for (slot, from_end) in [
+                ("ANTHROPIC_DEFAULT_OPUS_MODEL", 0),
+                ("ANTHROPIC_DEFAULT_SONNET_MODEL", 1),
+                ("ANTHROPIC_DEFAULT_HAIKU_MODEL", 2),
+            ] {
+                let m = pick(from_end);
+                env.insert(slot.to_string(), json!(m.clone()));
+                env.insert(format!("{}_NAME", slot), json!(display(&m)));
+            }
             // Claude Code 는 effort 를 보낼 수 없다 — /claude 라우트가 캐시의 기본값을 넣는다
             set_model_effort(model, level);
             Ok(vec![write_json_backup(&claude_settings(home), &obj)?])
@@ -1621,7 +1842,18 @@ fn apply_agent(home: &Path, id: &str, s: &Setup) -> std::io::Result<Vec<Written>
                 agent_base(id, base)
             );
             let text = toml_set_table(&text, "model_providers.vibe-proxy", &table);
-            Ok(vec![write_text_backup(&codex_config(home), &text)?])
+            // 모델 카탈로그: /model 피커에 vibe-proxy 모델이 뜨게 한다(누적 —
+            // codex debug models 의 번들 항목과 함께 저장). 번들 소스가 없으면 건너뛴다.
+            let mut written = Vec::new();
+            let cat = codex_catalog_path(home);
+            if let Some(catalog) = codex_merge_catalog(&cat, codex_bundled_catalog().as_ref(), s.model) {
+                let text = toml_set_top(&text, "model_catalog_json", &format!("\"{}\"", cat.display()));
+                written.push(write_text_backup(&cat, &serde_json::to_string_pretty(&catalog).unwrap_or_default())?);
+                written.push(write_text_backup(&codex_config(home), &text)?);
+            } else {
+                written.push(write_text_backup(&codex_config(home), &text)?);
+            }
+            Ok(written)
         }
         "opencode" => {
             let path = opencode_config(home);
@@ -1675,14 +1907,21 @@ fn apply_agent(home: &Path, id: &str, s: &Setup) -> std::io::Result<Vec<Written>
         "pi" => {
             let k = need_key("pi")?; // 키가 없으면 pi 가 로그인하라고 멈춘다
             let mut models = read_json_object(&pi_models(home))?;
-            let mut p = json!({
-                "name": "vibe-proxy (Mistral Vibe)",
-                "baseUrl": agent_base(id, base),
-                "api": "openai-completions",
-                "models": [{ "id": model, "name": format!("{} (vibe-proxy)", model), "input": if vision { vec!["text", "image"] } else { vec!["text"] } }]
+            let providers = object_mut(&mut models, "providers");
+            // 기존 vibe-proxy provider 에 모델을 누적한다 — pi 의 /model 피커가 전부 보여준다
+            let mut p = match providers.get("vibe-proxy") {
+                Some(v) if v.is_object() => v.as_object().unwrap().clone(),
+                _ => Map::new(),
+            };
+            p.insert("name".into(), json!("vibe-proxy (Mistral Vibe)"));
+            p.insert("baseUrl".into(), json!(agent_base(id, base)));
+            p.insert("api".into(), json!("openai-completions"));
+            p.insert("apiKey".into(), json!(k));
+            let mut entry = json!({
+                "id": model,
+                "name": format!("{} (vibe-proxy)", model),
+                "input": if vision { vec!["text", "image"] } else { vec!["text"] },
             });
-            p["apiKey"] = json!(k);
-            let entry = &mut p["models"][0];
             if let Some(c) = s.model.context {
                 entry["contextWindow"] = json!(c);
             }
@@ -1690,7 +1929,8 @@ fn apply_agent(home: &Path, id: &str, s: &Setup) -> std::io::Result<Vec<Written>
                 entry["reasoning"] = json!(true);
                 entry["thinkingLevelMap"] = pi_thinking_level_map(levels);
             }
-            object_mut(&mut models, "providers").insert("vibe-proxy".into(), p);
+            merge_by_id(array_mut(&mut p, "models"), model, entry);
+            providers.insert("vibe-proxy".into(), Value::Object(p));
             let mut settings = read_json_object(&pi_settings(home))?;
             settings.insert("defaultProvider".into(), json!("vibe-proxy"));
             settings.insert("defaultModel".into(), json!(model));
@@ -1720,22 +1960,27 @@ fn apply_agent(home: &Path, id: &str, s: &Setup) -> std::io::Result<Vec<Written>
         }
         "openclaw" => {
             let mut obj = read_json_object(&openclaw_config(home))?;
-            let mut p = json!({
-                "baseUrl": agent_base(id, base),
-                "api": "openai-completions",
-                "models": [{ "id": model, "name": format!("{} (vibe-proxy)", model) }]
-            });
+            let providers = object_mut(object_mut(&mut obj, "models"), "providers");
+            // 기존 vibe-proxy provider 에 모델을 누적한다(피커·허용 목록에 전부 남는다)
+            let mut p = match providers.get("vibe-proxy") {
+                Some(v) if v.is_object() => v.as_object().unwrap().clone(),
+                _ => Map::new(),
+            };
+            p.insert("baseUrl".into(), json!(agent_base(id, base)));
+            p.insert("api".into(), json!("openai-completions"));
             if let Some(k) = key {
-                p["apiKey"] = json!(k);
+                p.insert("apiKey".into(), json!(k));
             }
+            let mut entry = json!({ "id": model, "name": format!("{} (vibe-proxy)", model) });
             if !levels.is_empty() {
-                p["models"][0]["reasoning"] = json!(true);
+                entry["reasoning"] = json!(true);
             }
-            object_mut(object_mut(&mut obj, "models"), "providers").insert("vibe-proxy".into(), p);
+            merge_by_id(array_mut(&mut p, "models"), model, entry);
+            providers.insert("vibe-proxy".into(), Value::Object(p));
             let defaults = object_mut(object_mut(&mut obj, "agents"), "defaults");
             let primary = format!("vibe-proxy/{}", model);
-            object_mut(defaults, "model").insert("primary".into(), json!(primary));
-            // models 허용 목록이 있으면 그곳에도 넣어야 쓸 수 있다
+            object_mut(defaults, "model").insert("primary".into(), json!(primary.clone()));
+            // models 허용 목록이 있으면 그곳에도 넣어야 쓸 수 있다(누적: 지우지 않는다)
             if let Some(Value::Object(allow)) = defaults.get_mut("models") {
                 allow.insert(primary, json!({}));
             }
@@ -1746,18 +1991,16 @@ fn apply_agent(home: &Path, id: &str, s: &Setup) -> std::io::Result<Vec<Written>
             if patches.is_empty() {
                 return Err(invalid("no DSH profile with an llm-pi-ai entry under ~/.dsh/profiles/*/cordis.patch.yml".into()));
             }
-            let mut block = format!(
-                "      vibe-proxy:\n        displayName: vibe-proxy (Mistral Vibe)\n        api: openai-completions\n        baseURL: {}\n        retryPolicy:\n          mode: normal\n          maxRetries: 3\n        models:\n          - id: {}\n            name: {} (vibe-proxy)\n",
-                agent_base(id, base), model, model
-            );
-            if !levels.is_empty() {
-                block.push_str(&dsh_reasoning_efforts(levels));
-                block.push_str("            compat:\n              supportsReasoningEffort: true\n              maxTokensField: max_tokens\n");
-            }
+            let new_entry = dsh_model_entry(model, levels);
             let effort = level.map(|l| if l == "none" { "off" } else { l });
             let mut out = Vec::new();
             for p in patches {
                 let text = read_trimmed(&p);
+                // 블록에 이미 등록된 모델은 유지(같은 id 면 새 것으로 바꾼다) — 누적
+                let mut entries = dsh_existing_models(&text);
+                entries.retain(|e| !e.starts_with(&format!("          - id: {}\n", model)));
+                entries.push(new_entry.clone());
+                let block = dsh_block(&agent_base(id, base), &entries);
                 let text = dsh_patch(&text, &block, model, effort).ok_or_else(|| invalid(format!("unexpected layout in {}", p.display())))?;
                 out.push(write_text_backup(&p, &text)?);
             }
@@ -1901,8 +2144,20 @@ fn record_in(state: &Map<String, Value>, id: &str) -> Option<AgentRecord> {
 /// 되돌릴 "지금 뭘 쓰는가" 키(dsh 제외 — 프로파일마다 하나).
 fn selection_keys(id: &str) -> &'static [&'static str] {
     match id {
-        "claude" => &["model", "env.ANTHROPIC_BASE_URL", "env.ANTHROPIC_API_KEY", "env.ANTHROPIC_AUTH_TOKEN", "env.ANTHROPIC_MODEL"],
-        "codex" => &["model", "model_provider", "model_reasoning_effort"],
+        "claude" => &[
+            "model",
+            "env.ANTHROPIC_BASE_URL",
+            "env.ANTHROPIC_API_KEY",
+            "env.ANTHROPIC_AUTH_TOKEN",
+            "env.ANTHROPIC_MODEL",
+            "env.ANTHROPIC_DEFAULT_OPUS_MODEL",
+            "env.ANTHROPIC_DEFAULT_SONNET_MODEL",
+            "env.ANTHROPIC_DEFAULT_HAIKU_MODEL",
+            "env.ANTHROPIC_DEFAULT_OPUS_MODEL_NAME",
+            "env.ANTHROPIC_DEFAULT_SONNET_MODEL_NAME",
+            "env.ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME",
+        ],
+        "codex" => &["model", "model_provider", "model_reasoning_effort", "model_catalog_json"],
         "opencode" => &["model"],
         "pi" => &["defaultProvider", "defaultModel"],
         "goose" => &["GOOSE_PROVIDER", "GOOSE_MODEL"],
@@ -5672,7 +5927,12 @@ mod provider_tests {
                 assert_eq!(agent_status(&home, id, base), None, "{} should start unset", id);
                 let written = apply_agent(&home, id, &setup(&info(model), base, Some("k:1"), None)).unwrap_or_else(|e| panic!("{}: {}", name, e));
                 assert!(!written.is_empty());
-                assert!(written.iter().all(|w| w.backup.is_some()), "{}: existing files get a backup", name);
+                // 카탈로그 파일(vibe-proxy 가 통째로 만드는 파생물)은 새 파일이라 백업이 없다
+                assert!(
+                    written.iter().filter(|w| w.path != codex_catalog_path(&home)).all(|w| w.backup.is_some()),
+                    "{}: existing files get a backup",
+                    name
+                );
                 assert_eq!(agent_status(&home, id, base).as_deref(), Some(model), "{} status", name);
             }
             let n = backups(&home);
@@ -5692,7 +5952,19 @@ mod provider_tests {
             assert_eq!(c["env"]["ANTHROPIC_BASE_URL"], "http://127.0.0.1:8788/claude");
             assert_eq!(c["model"], model);
             let codex = std::fs::read_to_string(codex_config(&home)).unwrap();
-            assert!(codex.starts_with("# head\nmodel = \"mistral-large-4-0\"\n\nmodel_provider = \"vibe-proxy\"\n[projects.\"/x\"]"));
+            assert!(codex.starts_with("# head\nmodel = \"mistral-large-4-0\"\n\nmodel_provider = \"vibe-proxy\""));
+            // 카탈로그(번들이 있을 때만): model_catalog_json 이 그 파일을 가리키고 피커에 모델이 뜬다
+            if codex_catalog_path(&home).exists() {
+                assert!(codex.contains(&format!("model_catalog_json = \"{}\"", codex_catalog_path(&home).display())));
+                let cat: Value = serde_json::from_slice(&std::fs::read(codex_catalog_path(&home)).unwrap()).unwrap();
+                let slugs = |v: &Value| v["models"].as_array().unwrap().iter().filter_map(|m| m.get("slug").and_then(Value::as_str).map(str::to_string)).collect::<Vec<_>>();
+                let all = slugs(&cat);
+                assert!(all.contains(&"mistral-large-4-0".to_string()));
+                assert!(all.iter().any(|s| s.starts_with("gpt")), "bundled entries kept: {:?}", &all);
+            } else {
+                assert!(!codex.contains("model_catalog_json"));
+            }
+            assert!(codex.contains("[projects.\"/x\"]"));
             assert!(codex.contains("[model_providers.vibe-proxy]\nname = \"vibe-proxy (Mistral Vibe)\"\nbase_url = \"http://127.0.0.1:8788/codex/v1\"\nwire_api = \"responses\"\n"));
             let oc = std::fs::read_to_string(opencode_config(&home)).unwrap();
             assert!(oc.contains("// c") && oc.contains("\"zai\": { \"models\": {}, },"));
@@ -5834,6 +6106,102 @@ mod provider_tests {
             // 이미 적힌 모델은 같은 내용으로 다시 써도 백업이 늘지 않는다(멱등)
             apply_agent(&home, "opencode", &setup(&a, base, Some("k:1"), None)).unwrap();
             assert_eq!(backups(&home), 2);
+            std::fs::remove_dir_all(&home).ok();
+        });
+    }
+
+    /// pi·OpenClaw·DSH·Codex·Claude Code — 두 모델을 연달아 적용하면 에이전트의
+    /// 모델 목록/피커 슬롯에 둘 다 남는다. 기본값은 마지막에 고른 모델.
+    #[test]
+    fn models_accumulate_for_every_list_agent() {
+        let home = tmp_home("accumulate-all");
+        let base = "http://127.0.0.1:8788";
+        with_xdg(&home, || {
+            std::fs::create_dir_all(home.join(".dsh/profiles/web")).unwrap();
+            std::fs::write(home.join(".dsh/profiles/web/cordis.patch.yml"), "- id: llm-pi-ai\n  config:\n    providers:\n      zai:\n        apiKeyEnv: ZAI\n- id: agent-default-model\n  config:\n    provider: zai\n    model: glm\n").unwrap();
+            let a = info("mistral-large-4-0");
+            let b = info("mistral-medium-latest");
+
+            // pi: providers.vibe-proxy.models 배열 누적
+            apply_agent(&home, "pi", &setup(&a, base, Some("k:1"), None)).unwrap();
+            apply_agent(&home, "pi", &setup(&b, base, Some("k:1"), None)).unwrap();
+            let pm: Value = serde_json::from_slice(&std::fs::read(pi_models(&home)).unwrap()).unwrap();
+            let ids: Vec<&str> = pm["providers"]["vibe-proxy"]["models"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
+            assert_eq!(ids, ["mistral-large-4-0", "mistral-medium-latest"]);
+            let ps: Value = serde_json::from_slice(&std::fs::read(pi_settings(&home)).unwrap()).unwrap();
+            assert_eq!(ps["defaultModel"], "mistral-medium-latest"); // 마지막에 고른 것
+
+            // OpenClaw: models.providers.vibe-proxy.models + 허용 목록
+            std::fs::create_dir_all(agent_dir(&home, "openclaw")).unwrap();
+            std::fs::write(openclaw_config(&home), "{\"agents\": {\"defaults\": {\"model\": {\"primary\": \"zai/glm-5\"}, \"models\": {\"zai/glm-5\": {}}}}}\n").unwrap();
+            apply_agent(&home, "openclaw", &setup(&a, base, Some("k:1"), None)).unwrap();
+            apply_agent(&home, "openclaw", &setup(&b, base, Some("k:1"), None)).unwrap();
+            let oc: Value = serde_json::from_slice(&std::fs::read(openclaw_config(&home)).unwrap()).unwrap();
+            let oc_ids: Vec<&str> = oc["models"]["providers"]["vibe-proxy"]["models"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
+            assert_eq!(oc_ids, ["mistral-large-4-0", "mistral-medium-latest"]);
+            assert_eq!(oc["agents"]["defaults"]["model"]["primary"], "vibe-proxy/mistral-medium-latest");
+            for m in ["mistral-large-4-0", "mistral-medium-latest"] {
+                assert!(oc["agents"]["defaults"]["models"][format!("vibe-proxy/{}", m)].is_object(), "{} allowlisted", m);
+            }
+
+            // DSH: vibe-proxy 블록의 models 목록 누적
+            apply_agent(&home, "dsh", &setup(&a, base, None, None)).unwrap();
+            apply_agent(&home, "dsh", &setup(&b, base, None, None)).unwrap();
+            let patch = std::fs::read_to_string(home.join(".dsh/profiles/web/cordis.patch.yml")).unwrap();
+            assert!(patch.contains("          - id: mistral-large-4-0\n"));
+            assert!(patch.contains("          - id: mistral-medium-latest\n"));
+            assert!(patch.contains("    provider: vibe-proxy\n    model: mistral-medium-latest\n"));
+
+            // Codex: 카탈로그 파일에 vibe-proxy 항목 누적(번들과 함께)
+            apply_agent(&home, "codex", &setup(&a, base, None, None)).unwrap();
+            apply_agent(&home, "codex", &setup(&b, base, None, None)).unwrap();
+            if codex_catalog_path(&home).exists() {
+                let cat: Value = serde_json::from_slice(&std::fs::read(codex_catalog_path(&home)).unwrap()).unwrap();
+                let slugs: Vec<&str> = cat["models"].as_array().unwrap().iter().map(|m| m["slug"].as_str().unwrap()).collect();
+                assert!(slugs.contains(&"mistral-large-4-0") && slugs.contains(&"mistral-medium-latest"));
+                assert!(slugs.iter().any(|s| s.starts_with("gpt")), "bundled kept");
+            }
+            assert_eq!(toml_get_top(&std::fs::read_to_string(codex_config(&home)).unwrap(), "model").as_deref(), Some("mistral-medium-latest"));
+
+            // Claude Code: /model 피커의 opus·sonnet·haiku 슬롯에 누적
+            apply_agent(&home, "claude", &setup(&a, base, Some("k:1"), None)).unwrap();
+            let c: Value = serde_json::from_slice(&std::fs::read(claude_settings(&home)).unwrap()).unwrap();
+            for slot in ["ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL"] {
+                assert_eq!(c["env"][slot], "mistral-large-4-0", "{} all slots on first apply", slot);
+            }
+            apply_agent(&home, "claude", &setup(&b, base, Some("k:1"), None)).unwrap();
+            let c: Value = serde_json::from_slice(&std::fs::read(claude_settings(&home)).unwrap()).unwrap();
+            assert_eq!(c["env"]["ANTHROPIC_MODEL"], "mistral-medium-latest");
+            assert_eq!(c["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"], "mistral-medium-latest"); // 최신 = opus
+            assert_eq!(c["env"]["ANTHROPIC_DEFAULT_SONNET_MODEL"], "mistral-large-4-0"); // 그 전 = sonnet
+            assert_eq!(c["env"]["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "mistral-medium-latest"); // 목록이 짧으면 최신으로
+            assert_eq!(c["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL_NAME"], "mistral-medium-latest (vibe-proxy)");
+            std::fs::remove_dir_all(&home).ok();
+        });
+    }
+
+    /// codex 카탈로그 항목: reasoning 없는 모델도 supported_reasoning_levels(빈 배열)가
+    /// 있어야 codex 가 파싱을 거부하지 않는다.
+    #[test]
+    fn codex_catalog_entry_tolerates_models_without_reasoning() {
+        let home = tmp_home("catalog-noreason");
+        with_xdg(&home, || {
+            let bundled = json!({"models": [{
+                "slug": "gpt-x", "display_name": "GPT X", "shell_type": "unified_exec",
+                "model_messages": { "instructions_template": "prompt" },
+            }]});
+            let plain = ModelInfo { reasoning: Vec::new(), ..info("mistral-embed-x") };
+            let cat = codex_merge_catalog(&codex_catalog_path(&home), Some(&bundled), &plain).unwrap();
+            let e = cat["models"].as_array().unwrap().iter().find(|m| m["slug"] == "mistral-embed-x").unwrap();
+            assert_eq!(e["supported_reasoning_levels"], json!([]));
+            assert!(e.get("default_reasoning_level").is_none());
+            assert_eq!(e["model_messages"]["instructions_template"], "prompt"); // 번들 프롬프트 승계
+            assert_eq!(e["x_vibe_proxy"], true);
+            // 번들 소스가 없으면 카탈로그를 못 만든다(파일이 이미 있으면 그것으로)
+            assert!(codex_merge_catalog(&codex_catalog_path(&home), None, &plain).is_none());
+            std::fs::create_dir_all(codex_catalog_path(&home).parent().unwrap()).unwrap();
+            std::fs::write(codex_catalog_path(&home), serde_json::to_string(&cat).unwrap()).unwrap();
+            assert!(codex_merge_catalog(&codex_catalog_path(&home), None, &plain).is_some()); // 기존 파일에서 번들 재활용
             std::fs::remove_dir_all(&home).ok();
         });
     }
