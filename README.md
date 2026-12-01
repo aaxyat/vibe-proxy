@@ -45,12 +45,14 @@ The fix is one JSON field. The official Vibe CLI sends `metadata.call_source = "
 ## Quickstart
 
 ```bash
-# 1) install — downloads the binary, installs the systemd service and
-#    asks for your Mistral Vibe API key (input hidden)
+# 1) install — downloads the binary, asks for your Mistral Vibe API key
+#    (input hidden) and, on Linux, installs the systemd service
 curl -sSf https://raw.githubusercontent.com/pinion05/vibe-proxy/main/install.sh | bash
 ```
 
 Get a key once at [chat.mistral.ai/code/extensions](https://chat.mistral.ai/code/extensions) → **Vibe API 키** → **API 키 생성** (any plan works: Free, Pro, Education, Team). The installer prompts for it at the end; you can also set it later with `vibe-proxy login`.
+
+Linux (x86_64 & arm64) installs a systemd **user** service, so the proxy survives reboots. macOS (Apple Silicon & Intel) has no systemd — the installer skips the service and you start the proxy in a terminal instead: `vibe-proxy run`. Everything else (key, routes, `provider`, `update`) works the same.
 
 ```bash
 # 3) point anything OpenAI-compatible at the proxy
@@ -89,7 +91,7 @@ claude
 
 | Command | What it does |
 |---|---|
-| `vibe-proxy install` | install as a systemd **user** service and start it (boot-persistent). Safe to re-run: an existing install keeps its `--host`/`--port`, and the service restarts on the new binary |
+| `vibe-proxy install` | install as a systemd **user** service and start it (boot-persistent). Linux only — on macOS there is no service; run `vibe-proxy run` in a terminal instead. Safe to re-run: an existing install keeps its `--host`/`--port`, and the service restarts on the new binary |
 | `vibe-proxy update` | self-update from the latest GitHub release and restart the service |
 | `vibe-proxy on` / `off` | start / stop the service. **`off` also puts every agent that `provider` configured back on its previous provider** (Claude Code → its old `ANTHROPIC_BASE_URL`, OpenCode → its old default model, …); `on` switches them back to vibe-proxy. `uninstall`/`purge` restore too |
 | `vibe-proxy state` | full state: version, service, memory, listener, key, paths, last log lines |
@@ -103,7 +105,7 @@ Updating: re-run the install command (the one-liner above) — it replaces the b
 
 Flags: `install` and `run` accept `--host` (default `127.0.0.1`) and `--port` (default `8788`). `install` writes the choices into the unit file, e.g. `vibe-proxy install --host 0.0.0.0` for LAN/Tailscale use.
 
-Service logs: `journalctl --user -u vibe-proxy -f`
+Service logs: `journalctl --user -u vibe-proxy -f` (Linux)
 
 ## How it works
 
@@ -256,10 +258,12 @@ No async runtime, no web framework — `std` synchronous sockets, `rustls`, `ser
 ## 한국어: 빠른 시작
 
 ```bash
-# 1) 설치 (systemd 사용자 서비스로 등록)
+# 1) 설치 (Linux: systemd 사용자 서비스로 등록 / macOS: 터미널에서 직접 실행)
 curl -sSf https://raw.githubusercontent.com/pinion05/vibe-proxy/main/install.sh | bash
 
 # 2) Vibe API 키 저장 (chat.mistral.ai/code/extensions 에서 발급)
+#    macOS 에는 systemd 가 없어 서비스 등록을 건너뛴다 — 이후 터미널에서
+#    vibe-proxy run 으로 포그라운드 실행(나머지는 Linux 와 동일)
 vibe-proxy login
 
 # 3) 클라이언트 base URL 을 http://127.0.0.1:8788/v1 로 지정

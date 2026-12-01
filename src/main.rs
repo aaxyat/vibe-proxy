@@ -169,7 +169,7 @@ fn print_usage() {
         "vibe-proxy {} — route Mistral API usage to your Vibe & Studio quota
 
   vibe-proxy            run the proxy in the foreground
-  vibe-proxy install    install and start the systemd service (safe to re-run)
+  vibe-proxy install    install and start the systemd service (Linux only; safe to re-run)
   vibe-proxy update     update to the latest release and restart the service
   vibe-proxy state      show version, service, memory, listener, key
   vibe-proxy on         start the service and switch paused agents back to vibe-proxy
@@ -275,6 +275,15 @@ fn service_active() -> bool {
     )
 }
 
+// macOS 에는 systemd 가 없다 — 유닛 파일을 만들지 않고 실행법만 안내한다.
+#[cfg(target_os = "macos")]
+fn cmd_install(_args: &[String]) {
+    eprintln!("systemd services are Linux-only — on macOS, run the proxy in the foreground instead:");
+    eprintln!("    vibe-proxy run");
+    std::process::exit(1);
+}
+
+#[cfg(not(target_os = "macos"))]
 fn cmd_install(args: &[String]) {
     // 재실행 시 기존 host/port 를 물려받는다(명시적 플래그가 우선) — 반복 설치가 안전한 갱신
     let existing_unit = std::fs::read_to_string(unit_path()).ok();
@@ -2622,6 +2631,22 @@ fn provider_base_url(args: &[String]) -> String {
 
 #[cfg(unix)]
 mod tty {
+    // struct termios 의 레이아웃은 OS 마다 다르다(필드 폭·c_line 유무·NCCS).
+    //   Linux — tcflag_t/speed_t = u32, c_line 있음, c_cc[32]  (60 bytes)
+    //   macOS  — tcflag_t/speed_t = u64, c_line 없음, c_cc[20]  (72 bytes)
+    #[cfg(target_os = "macos")]
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Termios {
+        c_iflag: u64,
+        c_oflag: u64,
+        c_cflag: u64,
+        c_lflag: u64,
+        c_cc: [u8; 20],
+        c_ispeed: u64,
+        c_ospeed: u64,
+    }
+    #[cfg(not(target_os = "macos"))]
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct Termios {
@@ -2665,16 +2690,8 @@ mod tty {
                 if isatty(0) == 0 || isatty(1) == 0 {
                     return None;
                 }
-                let mut orig = Termios {
-                    c_iflag: 0,
-                    c_oflag: 0,
-                    c_cflag: 0,
-                    c_lflag: 0,
-                    c_line: 0,
-                    c_cc: [0; 32],
-                    c_ispeed: 0,
-                    c_ospeed: 0,
-                };
+                // tcgetattr 이 통째로 덮어쓸 버퍼일 뿐 — 필드 레이아웃과 무관하게 0으로 둔다.
+                let mut orig: Termios = std::mem::zeroed();
                 if tcgetattr(0, &mut orig) != 0 {
                     return None;
                 }
