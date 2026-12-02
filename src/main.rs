@@ -4518,6 +4518,18 @@ fn usage_pair(u: Option<&Value>) -> Option<(u64, Option<u64>)> {
     Some((inp, out))
 }
 
+/// Anthropic 의 cache_read_input_tokens 값. 업스트림은 프롬프트 캐시로 재사용한
+/// 토큰 수를 prompt_tokens_details.cached_tokens 로 알려 준다. 그 밖에 이미
+/// Anthropic 형식(cache_read_input_tokens)으로 오는 응답도 있다.
+fn usage_cached(u: Option<&Value>) -> u64 {
+    let Some(u) = u.and_then(Value::as_object) else { return 0 };
+    u.get("prompt_tokens_details")
+        .and_then(|d| d.get("cached_tokens"))
+        .or_else(|| u.get("cache_read_input_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+}
+
 /// OpenAI finish_reason → Anthropic stop_reason. tool_use 블록이 있으면 항상 tool_use.
 fn stop_reason(finish: Option<&str>, has_tool: bool) -> &'static str {
     if has_tool {
@@ -4572,6 +4584,7 @@ fn openai_to_anthropic(body: &[u8], model: &str) -> Option<Vec<u8>> {
         }
     }
     let (inp, out) = usage_pair(v.get("usage")).unwrap_or((0, None));
+    let cached = usage_cached(v.get("usage"));
     let out_body = json!({
         "id": format!("msg_{}", vstr(&v, "id").unwrap_or("vibeproxy")),
         "type": "message",
@@ -4581,10 +4594,10 @@ fn openai_to_anthropic(body: &[u8], model: &str) -> Option<Vec<u8>> {
         "stop_reason": stop_reason(vstr(choice, "finish_reason"), has_tool),
         "stop_sequence": null,
         "usage": {
-            "input_tokens": inp,
+            "input_tokens": inp.saturating_sub(cached),
             "output_tokens": out.unwrap_or(0),
             "cache_creation_input_tokens": 0,
-            "cache_read_input_tokens": 0,
+            "cache_read_input_tokens": cached,
         },
     });
     serde_json::to_vec(&out_body).ok()
@@ -4595,6 +4608,8 @@ fn openai_to_anthropic(body: &[u8], model: &str) -> Option<Vec<u8>> {
 struct ClaudeStream {
     model: String,
     input_tokens: u64,
+    /// 업스트림이 알려 준 캐시 재사용 토큰 수(prompt_tokens_details.cached_tokens)
+    cached_tokens: u64,
     started: bool,
     stopped: bool,
     /// 현재 열린 블록: (종류 "text"|"thinking"|"tool", 블록 번호)
@@ -4613,6 +4628,7 @@ impl ClaudeStream {
         ClaudeStream {
             model: req.model.clone(),
             input_tokens: req.input_tokens,
+            cached_tokens: 0,
             started: false,
             stopped: false,
             cur: None,
@@ -4645,10 +4661,10 @@ impl ClaudeStream {
                     "stop_reason": null,
                     "stop_sequence": null,
                     "usage": {
-                        "input_tokens": self.input_tokens,
+                        "input_tokens": self.input_tokens.saturating_sub(self.cached_tokens),
                         "output_tokens": 0,
                         "cache_creation_input_tokens": 0,
-                        "cache_read_input_tokens": 0,
+                        "cache_read_input_tokens": self.cached_tokens,
                     },
                 },
             }),
@@ -4745,10 +4761,10 @@ impl ClaudeStream {
                 "type": "message_delta",
                 "delta": { "stop_reason": stop_reason(self.finish.as_deref(), self.has_tool), "stop_sequence": null },
                 "usage": {
-                    "input_tokens": self.input_tokens,
+                    "input_tokens": self.input_tokens.saturating_sub(self.cached_tokens),
                     "output_tokens": out_tokens,
                     "cache_creation_input_tokens": 0,
-                    "cache_read_input_tokens": 0,
+                    "cache_read_input_tokens": self.cached_tokens,
                 },
             }),
         ));
@@ -4806,6 +4822,7 @@ impl LineTransform for ClaudeStream {
             if o.is_some() {
                 self.out_tokens = o;
             }
+            self.cached_tokens = usage_cached(v.get("usage"));
         }
         if let Some(choice) = v.get("choices").and_then(Value::as_array).and_then(|a| a.first()) {
             if let Some(delta) = choice.get("delta") {
@@ -5408,6 +5425,33 @@ mod tests {
             {"type":"text","text":"Hi there!"}
         ]));
         assert_eq!(v["usage"], json!({"input_tokens":22,"output_tokens":9,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}));
+    }
+
+    #[test]
+    fn claude_usage_reports_upstream_prompt_cache() {
+        // 업스트림이 캐시로 재사용한 토큰을 알려 주면 그대로 노출하고,
+        // input_tokens 는 캐시분을 뺀 새 토큰만 센다(Anthropic 의미론).
+        let out = openai_to_anthropic(
+            br#"{"id":"d1","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}],
+                "usage":{"prompt_tokens":1000,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":768}}}"#,
+            "claude",
+        )
+        .unwrap();
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["usage"]["cache_read_input_tokens"], 768);
+        assert_eq!(v["usage"]["input_tokens"], 232);
+        assert_eq!(v["usage"]["cache_creation_input_tokens"], 0);
+
+        // 캐시 정보가 없는 응답은 0 으로 남고 입력은 그대로다.
+        let out = openai_to_anthropic(
+            br#"{"id":"d2","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}],
+                "usage":{"prompt_tokens":40,"completion_tokens":2}}"#,
+            "claude",
+        )
+        .unwrap();
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["usage"]["cache_read_input_tokens"], 0);
+        assert_eq!(v["usage"]["input_tokens"], 40);
     }
 
     #[test]
