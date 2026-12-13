@@ -38,7 +38,8 @@ The proxy attaches the stored key to any request that has no `Authorization` hea
 
 - Inside the container the proxy listens on `0.0.0.0:8788`; control who can reach it with the published port.
 - Configuration uses the same env vars as the binary (`PORT`, `VIBE_PROXY_UPSTREAM`, `VIBE_PROXY_CLAUDE_MODEL`, …).
-- The host-side commands (`install`, `update`, `provider`, `on`/`off`) manage systemd and your local agent configs, so they don't apply inside a container. To point your agents at the container, run `vibe-proxy provider` from a host install, or set the base URLs by hand as shown under [Routes](../README.md#routes).
+- Background self-update disables itself automatically inside containers (`/.dockerenv`, `/run/.containerenv`, or `KUBERNETES_SERVICE_HOST` — update by pulling the new image instead), and `SIGTERM` / `SIGINT` drains active connections cleanly within Docker's stop window.
+- The host-side commands (`install`, `update`, `provider`, `on`/`off`) manage systemd, host binaries, and your local agent configs, so they don't apply inside a container. To point your agents at the container, run `vibe-proxy provider` from a host install, or set the base URLs by hand as shown under [Routes](../README.md#routes).
 - `vibe-proxy health` is the image's healthcheck: exit 0 when the proxy accepts connections on `127.0.0.1:$PORT`.
 
 ## Build it yourself

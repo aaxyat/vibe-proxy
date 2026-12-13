@@ -40,6 +40,35 @@ mkdir -p "${BIN_DIR}"
 TMP="$(mktemp -d)"
 trap 'rm -rf "${TMP}"' EXIT
 curl -fsSL "https://github.com/${REPO}/releases/download/${TAG}/${ASSET}" -o "${TMP}/${ASSET}"
+SUMS_CODE="$(curl -sSL -o "${TMP}/SHA256SUMS" -w '%{http_code}' "https://github.com/${REPO}/releases/download/${TAG}/SHA256SUMS" || true)"
+case "${SUMS_CODE}" in
+  200)
+    EXPECTED_SHA="$(awk -v target="${ASSET}" '
+      /^[[:space:]]*#/ || NF < 2 { next }
+      {
+        name = $2
+        sub(/^\*/, "", name)
+        sub(/^\.\//, "", name)
+        n = split(name, parts, "/")
+        if (name == target || parts[n] == target) { print tolower($1); exit }
+      }' "${TMP}/SHA256SUMS")"
+    [ -n "${EXPECTED_SHA}" ] || die "SHA256SUMS does not contain an entry for ${ASSET}"
+    if command -v sha256sum >/dev/null 2>&1; then
+      ACTUAL_SHA="$(sha256sum "${TMP}/${ASSET}" | awk '{print tolower($1)}')"
+    elif command -v shasum >/dev/null 2>&1; then
+      ACTUAL_SHA="$(shasum -a 256 "${TMP}/${ASSET}" | awk '{print tolower($1)}')"
+    else
+      die "sha256sum or shasum is required to verify ${ASSET}"
+    fi
+    [ "${EXPECTED_SHA}" = "${ACTUAL_SHA}" ] || die "checksum mismatch for ${ASSET} (expected ${EXPECTED_SHA}, got ${ACTUAL_SHA})"
+    ;;
+  404)
+    printf '\033[1;33mnote:\033[0m release %s has no SHA256SUMS (legacy release) — skipping checksum verification\n' "${TAG}"
+    ;;
+  *)
+    die "failed to download SHA256SUMS (HTTP ${SUMS_CODE})"
+    ;;
+esac
 tar -xzf "${TMP}/${ASSET}" -C "${TMP}"
 # v0.1.13 이하 tarball 은 멤버명이 vibe-proxy 가 아니라 에셋명과 같다 — 찾아서 맞춘다
 if [ ! -f "${TMP}/vibe-proxy" ]; then

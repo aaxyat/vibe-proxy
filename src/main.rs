@@ -58,7 +58,8 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -136,10 +137,7 @@ fn main() {
     // 닫히는 경우 println! 이 panic(Broken pipe)으로 죽는 대신 조용히 끝나게.
     #[cfg(unix)]
     unsafe {
-        extern "C" {
-            fn signal(signum: i32, handler: usize) -> usize;
-        }
-        signal(13 /* SIGPIPE */, 0 /* SIG_DFL */);
+        sys::signal(13 /* SIGPIPE */, 0 /* SIG_DFL */);
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -174,7 +172,12 @@ fn print_usage() {
 
   vibe-proxy            run the proxy in the foreground
   vibe-proxy install    install and start the systemd service (Linux only; safe to re-run)
-  vibe-proxy update     update to the latest release and restart the service
+  vibe-proxy update     update to the latest release (verify, smoke-test, reload)
+                        update --check             check without installing
+                        update --force             reinstall latest even if same version
+                        update rollback            restore previous version (.prev)
+                        update auto [on|off|notify|status]
+                        update interval <duration> set check cadence (e.g. 6h, 30m)
   vibe-proxy state      show version, service, memory, listener, key
   vibe-proxy on         start the service and switch paused agents back to vibe-proxy
   vibe-proxy off        stop the service and restore the agents it configured (on undoes it)
@@ -196,7 +199,8 @@ routes   /v1      Mistral native, byte-for-byte
          /claude  …/claude     Anthropic Messages API translated (Claude Code 등)
          /codex   …/codex/v1   Responses API passthrough for Codex CLI (tools filtered)
 env      PORT · VIBE_PROXY_HOST · VIBE_PROXY_UPSTREAM · VIBE_PROXY_KEY_FILE
-         VIBE_PROXY_CLAUDE_MODEL · VIBE_PROXY_CLAUDE_FAST_MODEL",
+         VIBE_PROXY_CLAUDE_MODEL · VIBE_PROXY_CLAUDE_FAST_MODEL
+         VIBE_PROXY_AUTO_UPDATE · VIBE_PROXY_UPDATE_INTERVAL · VIBE_PROXY_UPDATE_DRAIN_SECS",
         VERSION
     );
 }
@@ -384,6 +388,10 @@ fn cmd_purge() {
     let _ = std::fs::remove_dir_all(config_dir());
     println!("✓ key and config removed");
     if let Ok(exe) = std::env::current_exe() {
+        let backup = backup_path_for(&exe);
+        if std::fs::remove_file(&backup).is_ok() {
+            println!("✓ backup removed ({})", backup.display());
+        }
         if std::fs::remove_file(&exe).is_ok() {
             println!("✓ binary removed ({})", exe.display());
         }
@@ -503,6 +511,7 @@ fn cmd_state() {
         "upstream : {}",
         std::env::var("VIBE_PROXY_UPSTREAM").unwrap_or_else(|_| "https://api.mistral.ai".into())
     );
+    println!("update   : {}", format_update_summary(&binary_path(), &load_update_state()));
     if let Some(a) = agents_summary(&home_dir()) {
         println!("agents   : {}", a);
     }
@@ -566,11 +575,6 @@ fn resolve_location(base: &str, loc: &str) -> String {
     }
 }
 
-/// 최소한의 HTTPS GET(리다이렉트 추적). 프로세스 외부 프로그램 없이 코어의 rustls 스택 재사용.
-fn http_get(url: &str) -> std::io::Result<(u16, Vec<u8>)> {
-    http_get_auth(url, None)
-}
-
 /// bearer 가 있으면 Authorization 헤더를 붙인다(모델 목록을 업스트림에서 직접 받을 때).
 fn http_get_auth(url: &str, bearer: Option<&str>) -> std::io::Result<(u16, Vec<u8>)> {
     http_request("GET", url, None, bearer)
@@ -588,6 +592,17 @@ fn http_request_headers(
     bearer: Option<&str>,
     extra_headers: &[(&str, &str)],
 ) -> std::io::Result<(u16, Vec<u8>)> {
+    let (status, _headers, body) = http_request_full(method, url, body, bearer, extra_headers)?;
+    Ok((status, body))
+}
+
+fn http_request_full(
+    method: &str,
+    url: &str,
+    body: Option<&[u8]>,
+    bearer: Option<&str>,
+    extra_headers: &[(&str, &str)],
+) -> std::io::Result<(u16, Vec<(String, String)>, Vec<u8>)> {
     let mut current = url.to_string();
     let mut cur_method = method.to_string();
     let mut cur_body = body;
@@ -647,8 +662,16 @@ fn http_request_headers(
         let uchunked = header_get(&uheaders, "transfer-encoding")
             .map(|v| v.to_ascii_lowercase().contains("chunked"))
             .unwrap_or(false);
-        let resp_body = read_body_full(&mut ureader, ucl, uchunked)?;
-        if (300..400).contains(&status) {
+        let no_body = cur_method.eq_ignore_ascii_case("HEAD")
+            || status == 204
+            || status == 304
+            || (100..200).contains(&status);
+        let resp_body = if no_body {
+            Vec::new()
+        } else {
+            read_body_full(&mut ureader, ucl, uchunked)?
+        };
+        if (300..400).contains(&status) && status != 304 {
             if let Some((_, loc)) = uheaders.iter().find(|(k, _)| k == "location") {
                 let next = resolve_location(&current, loc);
                 if let Ok((next_origin, _, _)) = split_url(&next) {
@@ -664,7 +687,7 @@ fn http_request_headers(
                 continue;
             }
         }
-        return Ok((status, resp_body));
+        return Ok((status, uheaders, resp_body));
     }
     Err(std::io::Error::new(std::io::ErrorKind::Other, "too many redirects"))
 }
@@ -786,107 +809,1538 @@ fn read_body_full(
     Ok(body)
 }
 
-fn cmd_update(_args: &[String]) {
-    println!("current  : {}", VERSION);
-    let latest = match http_get(&format!("https://api.github.com/repos/{}/releases/latest", REPO)) {
-        Ok((200, body)) => serde_json::from_slice::<serde_json::Value>(&body)
-            .ok()
-            .and_then(|v| v.get("tag_name").and_then(|t| t.as_str()).map(str::to_string)),
-        Ok((status, _)) => {
-            eprintln!("GitHub API returned HTTP {}", status);
-            None
-        }
-        Err(e) => {
-            eprintln!("could not reach GitHub: {}", e);
-            None
-        }
-    };
-    let latest = match latest {
-        Some(l) => l,
-        None => {
-            eprintln!(
-                "run the installer instead: curl -sSf https://raw.githubusercontent.com/{}/main/install.sh | bash",
-                REPO
-            );
-            std::process::exit(1);
-        }
-    };
-    let latest_ver = latest.trim_start_matches('v').to_string();
-    println!("latest   : {}", latest_ver);
-    if latest_ver == VERSION {
-        println!("✓ already up to date");
-        return;
+// ---------------------------------------------------------------------------
+// update primitives: SHA-256, SemVer, duration parsing, POSIX FFI
+// ---------------------------------------------------------------------------
+
+const MIN_UPDATE_INTERVAL_SECS: u64 = 300;
+const DEFAULT_UPDATE_INTERVAL_SECS: u64 = 6 * 3600;
+const DEFAULT_UPDATE_INITIAL_DELAY_SECS: u64 = 120;
+const DEFAULT_UPDATE_DRAIN_SECS: u64 = 30;
+const UPDATE_FAIL_COOLDOWN_SECS: u64 = 24 * 3600;
+const BOOT_VERIFY_WINDOW_SECS: u64 = 300;
+const DEFAULT_BOOT_HEALTH_WINDOW_SECS: u64 = 10;
+const UPDATE_LOCK_STALE_SECS: u64 = 900;
+const UNPARSEABLE_LOCK_GRACE_SECS: u64 = 10;
+
+/// Standard FIPS 180-4 SHA-256 digest returned as 64 lowercase hex chars.
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(data.len() + 72);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
     }
-    let asset = match asset_name() {
-        Some(a) => a,
-        None => {
-            eprintln!(
-                "no prebuilt binary for {}/{} — build from source: cargo install --git https://github.com/{}",
-                std::env::consts::OS,
-                std::env::consts::ARCH,
-                REPO
-            );
-            std::process::exit(1);
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, word) in chunk.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
         }
-    };
-    let url = format!("https://github.com/{}/releases/download/{}/{}", REPO, latest, asset);
-    print!("downloading {} … ", asset);
-    let _ = std::io::Write::flush(&mut std::io::stdout());
-    let body = match http_get(&url) {
-        Ok((200, body)) => body,
-        Ok((status, _)) => {
-            println!("HTTP {}", status);
-            eprintln!(
-                "download failed — re-run the installer: curl -sSf https://raw.githubusercontent.com/{}/main/install.sh | bash",
-                REPO
-            );
-            std::process::exit(1);
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
         }
-        Err(e) => {
-            println!();
-            eprintln!("download failed: {}", e);
-            std::process::exit(1);
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
         }
-    };
-    println!("{} bytes", body.len());
-    // 실행 파일 매직 확인(HTML 오류 페이지를 바이너리로 설치하는 사고 방지)
-    let is_exec = body.starts_with(&[0x7f, b'E', b'L', b'F'])
-        || body.starts_with(&[0xcf, 0xfa, 0xed, 0xfe])
-        || body.starts_with(&[0xca, 0xfe, 0xba, 0xbe]);
-    if !is_exec {
-        eprintln!("downloaded file is not an executable — aborting");
-        std::process::exit(1);
+        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(delta);
+        }
     }
-    let exe = match std::env::current_exe() {
-        Ok(e) => e,
-        Err(e) => {
-            eprintln!("cannot locate my own binary: {}", e);
-            std::process::exit(1);
-        }
-    };
-    let tmp = exe.with_extension("new");
-    if let Err(e) = std::fs::write(&tmp, &body) {
-        eprintln!("could not write {}: {}", tmp.display(), e);
-        std::process::exit(1);
+    let mut out = String::with_capacity(64);
+    for word in h {
+        out.push_str(&format!("{:08x}", word));
     }
+    out
+}
+
+fn parse_sha256sums(text: &str, filename: &str) -> Option<String> {
+    let target = filename.strip_prefix("./").unwrap_or(filename);
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((digest, rest)) = line.split_once(char::is_whitespace) else {
+            continue;
+        };
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let rest = rest.trim_start();
+        let entry = rest.strip_prefix('*').unwrap_or(rest).trim();
+        let entry = entry.strip_prefix("./").unwrap_or(entry);
+        let base = entry.rsplit('/').next().unwrap_or(entry);
+        if entry == target || base == target {
+            return Some(digest.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SemVer {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre: Option<String>,
+}
+
+impl SemVer {
+    fn parse(s: &str) -> Option<Self> {
+        let s = s.trim();
+        let s = s.strip_prefix('v').or_else(|| s.strip_prefix('V')).unwrap_or(s);
+        let s = s.split('+').next().unwrap_or(s);
+        let (core, pre) = match s.split_once('-') {
+            Some((c, p)) => (c, Some(p.to_string()).filter(|p| !p.is_empty())),
+            None => (s, None),
+        };
+        let mut parts = core.split('.');
+        let major = parts.next()?.parse::<u64>().ok()?;
+        let minor = parts.next()?.parse::<u64>().ok()?;
+        let patch = parts.next()?.parse::<u64>().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(SemVer { major, minor, patch, pre })
+    }
+}
+
+fn cmp_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut ia = a.split('.');
+    let mut ib = b.split('.');
+    loop {
+        match (ia.next(), ib.next()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (Some(sa), Some(sb)) => {
+                let ord = match (sa.parse::<u64>(), sb.parse::<u64>()) {
+                    (Ok(na), Ok(nb)) => na.cmp(&nb),
+                    (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+                    (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+                    (Err(_), Err(_)) => sa.cmp(sb),
+                };
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(|| match (&self.pre, &other.pre) {
+                (None, None) => std::cmp::Ordering::Equal,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (Some(a), Some(b)) => cmp_prerelease(a, b),
+            })
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn parse_duration_secs(s: &str) -> Option<u64> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (num_str, unit) = s.split_at(split);
+    if num_str.is_empty() {
+        return None;
+    }
+    let num = num_str.parse::<u64>().ok()?;
+    let mult = match unit.trim().to_ascii_lowercase().as_str() {
+        "" | "s" | "sec" | "secs" => 1,
+        "m" | "min" | "mins" => 60,
+        "h" | "hr" | "hrs" => 3600,
+        "d" | "day" | "days" => 86400,
+        _ => return None,
+    };
+    num.checked_mul(mult)
+}
+
+#[cfg(unix)]
+mod sys {
+    use std::collections::BTreeMap;
+    use std::ffi::{c_char, CString, OsString};
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    use std::path::Path;
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    pub struct PollFd {
+        pub fd: i32,
+        pub events: i16,
+        pub revents: i16,
+    }
+
+    #[cfg(target_os = "macos")]
+    pub type NfdsT = u32;
+    #[cfg(not(target_os = "macos"))]
+    pub type NfdsT = usize;
+
+    pub const POLLIN: i16 = 0x0001;
+    pub const POLLERR: i16 = 0x0008;
+    pub const POLLHUP: i16 = 0x0010;
+
+    pub const F_GETFD: i32 = 1;
+    pub const F_SETFD: i32 = 2;
+    pub const FD_CLOEXEC: i32 = 1;
+    pub const F_GETFL: i32 = 3;
+    pub const F_SETFL: i32 = 4;
+    pub const W_OK: i32 = 2;
+
+    #[cfg(target_os = "macos")]
+    pub const O_NONBLOCK: i32 = 0x0004;
+    #[cfg(not(target_os = "macos"))]
+    pub const O_NONBLOCK: i32 = 0x0800;
+
+    pub const SIGINT: i32 = 2;
+    pub const SIGTERM: i32 = 15;
+    #[cfg(target_os = "macos")]
+    pub const SIGUSR1: i32 = 30;
+    #[cfg(not(target_os = "macos"))]
+    pub const SIGUSR1: i32 = 10;
+
+    extern "C" {
+        pub fn pipe(fds: *mut i32) -> i32;
+        pub fn poll(fds: *mut PollFd, nfds: NfdsT, timeout: i32) -> i32;
+        pub fn read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
+        pub fn write(fd: i32, buf: *const std::ffi::c_void, count: usize) -> isize;
+        pub fn close(fd: i32) -> i32;
+        pub fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+        pub fn access(pathname: *const c_char, mode: i32) -> i32;
+        pub fn kill(pid: i32, sig: i32) -> i32;
+        pub fn execve(
+            pathname: *const c_char,
+            argv: *const *const c_char,
+            envp: *const *const c_char,
+        ) -> i32;
+        pub fn signal(signum: i32, handler: usize) -> usize;
+        pub fn _exit(code: i32) -> !;
+    }
+
+    pub fn set_cloexec(fd: i32, cloexec: bool) -> std::io::Result<()> {
+        let flags = unsafe { fcntl(fd, F_GETFD) };
+        if flags < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let next = if cloexec { flags | FD_CLOEXEC } else { flags & !FD_CLOEXEC };
+        if unsafe { fcntl(fd, F_SETFD, next) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub fn set_nonblocking_fd(fd: i32, nonblocking: bool) -> std::io::Result<()> {
+        let flags = unsafe { fcntl(fd, F_GETFL) };
+        if flags < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let next = if nonblocking { flags | O_NONBLOCK } else { flags & !O_NONBLOCK };
+        if unsafe { fcntl(fd, F_SETFL, next) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub fn make_wakeup_pipe() -> std::io::Result<(i32, i32)> {
+        let mut fds = [-1i32; 2];
+        if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        for fd in fds {
+            if let Err(e) = set_cloexec(fd, true).and_then(|_| set_nonblocking_fd(fd, true)) {
+                unsafe {
+                    close(fds[0]);
+                    close(fds[1]);
+                }
+                return Err(e);
+            }
+        }
+        Ok((fds[0], fds[1]))
+    }
+
+    pub fn poll_fds(fds: &mut [PollFd], timeout_ms: i32) -> std::io::Result<i32> {
+        let rc = unsafe { poll(fds.as_mut_ptr(), fds.len() as NfdsT, timeout_ms) };
+        if rc < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(rc)
+        }
+    }
+
+    pub fn drain_fd(fd: i32) {
+        let mut buf = [0u8; 64];
+        loop {
+            let n = unsafe { read(fd, buf.as_mut_ptr() as *mut std::ffi::c_void, buf.len()) };
+            if n <= 0 {
+                break;
+            }
+        }
+    }
+
+    pub fn notify_fd(fd: i32) {
+        if fd >= 0 {
+            let b = [1u8; 1];
+            unsafe {
+                let _ = write(fd, b.as_ptr() as *const std::ffi::c_void, 1);
+            }
+        }
+    }
+
+    pub fn is_dir_writable(path: &Path) -> bool {
+        let Ok(cstr) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        unsafe { access(cstr.as_ptr(), W_OK) == 0 }
+    }
+
+    pub fn pid_alive(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        let rc = unsafe { kill(pid as i32, 0) };
+        if rc == 0 {
+            true
+        } else {
+            std::io::Error::last_os_error().raw_os_error() == Some(1) // EPERM
+        }
+    }
+
+    pub fn send_reload_signal(pid: u32) -> bool {
+        pid > 0 && unsafe { kill(pid as i32, SIGUSR1) == 0 }
+    }
+
+    pub fn execve_with_extra_env(
+        exe: &Path,
+        args: &[String],
+        extra_env: &[(&str, Option<String>)],
+    ) -> std::io::Error {
+        let Ok(exe_c) = CString::new(exe.as_os_str().as_bytes()) else {
+            return std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid exe path");
+        };
+        let mut arg_cstrs = Vec::new();
+        if args.is_empty() {
+            arg_cstrs.push(exe_c.clone());
+        } else {
+            for a in args {
+                let bytes: Vec<u8> = a.as_bytes().iter().copied().filter(|&b| b != 0).collect();
+                arg_cstrs.push(CString::new(bytes).unwrap_or_else(|_| exe_c.clone()));
+            }
+        }
+        let mut argv_ptrs: Vec<*const c_char> = arg_cstrs.iter().map(|s| s.as_ptr()).collect();
+        argv_ptrs.push(std::ptr::null());
+
+        let mut env_map: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+        for (k, v) in extra_env {
+            let key = OsString::from(k);
+            match v {
+                Some(val) => {
+                    env_map.insert(key, OsString::from(val));
+                }
+                None => {
+                    env_map.remove(&key);
+                }
+            }
+        }
+        let mut env_cstrs = Vec::with_capacity(env_map.len());
+        for (k, v) in env_map {
+            let mut raw = k.into_vec();
+            raw.push(b'=');
+            raw.extend_from_slice(&v.into_vec());
+            raw.retain(|&b| b != 0);
+            if let Ok(cs) = CString::new(raw) {
+                env_cstrs.push(cs);
+            }
+        }
+        let mut envp_ptrs: Vec<*const c_char> = env_cstrs.iter().map(|s| s.as_ptr()).collect();
+        envp_ptrs.push(std::ptr::null());
+
+        unsafe {
+            execve(exe_c.as_ptr(), argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
+        }
+        std::io::Error::last_os_error()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// update state, lock, policy, verification & atomic swap pipeline
+// ---------------------------------------------------------------------------
+
+fn update_state_path() -> PathBuf {
+    config_dir().join("update.json")
+}
+
+fn update_lock_path() -> PathBuf {
+    config_dir().join("update.lock")
+}
+
+fn run_pid_path_for(pid: u32) -> PathBuf {
+    config_dir().join(format!("run.{}.pid", pid))
+}
+
+fn legacy_run_pid_path() -> PathBuf {
+    config_dir().join("run.pid")
+}
+
+fn backup_path_for(exe: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.prev", exe.display()))
+}
+
+fn write_atomic_file(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = PathBuf::from(format!("{}.tmp.{}", path.display(), std::process::id()));
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(mode)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        let _ = f.sync_all();
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode));
     }
-    if let Err(e) = std::fs::rename(&tmp, &exe) {
-        eprintln!("could not replace {}: {}", exe.display(), e);
+    #[cfg(not(unix))]
+    {
+        let _ = mode;
+        std::fs::write(&tmp, bytes)?;
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
-        std::process::exit(1);
+        return Err(e);
     }
-    if service_active() {
+    Ok(())
+}
+
+fn write_run_pid(exe: &Path, port: u16) -> PathBuf {
+    let pid = std::process::id();
+    let path = run_pid_path_for(pid);
+    let text = format!("{}\n{}\n{}\n", pid, port, exe.display());
+    let _ = write_atomic_file(&path, text.as_bytes(), 0o600);
+    path
+}
+
+fn parse_run_pid_file(path: &Path) -> Option<(u32, Option<u16>, PathBuf)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let pid = lines.first()?.parse::<u32>().ok().filter(|&p| p > 0)?;
+    match lines.len() {
+        2 => Some((pid, None, PathBuf::from(lines[1]))),
+        n if n >= 3 => Some((pid, lines[1].parse::<u16>().ok(), PathBuf::from(lines[2]))),
+        _ => None,
+    }
+}
+
+fn collect_live_run_pids(clean_stale: bool) -> Vec<(u32, Option<u16>, PathBuf)> {
+    let mut out = Vec::new();
+    let dir = config_dir();
+    let mut paths = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                if (name.starts_with("run.") && name.ends_with(".pid")) || name == "run.pid" {
+                    paths.push(p);
+                }
+            }
+        }
+    }
+    let legacy = legacy_run_pid_path();
+    if legacy.exists() && !paths.contains(&legacy) {
+        paths.push(legacy);
+    }
+    for p in paths {
+        let Some((pid, port, exe)) = parse_run_pid_file(&p) else {
+            continue;
+        };
+        #[cfg(unix)]
+        if !sys::pid_alive(pid) {
+            if clean_stale {
+                let _ = std::fs::remove_file(&p);
+            }
+            continue;
+        }
+        out.push((pid, port, exe));
+    }
+    out
+}
+
+struct RunPidGuard {
+    path: PathBuf,
+}
+
+impl RunPidGuard {
+    fn acquire(exe: &Path, port: u16) -> Self {
+        let path = write_run_pid(exe, port);
+        Self { path }
+    }
+}
+
+impl Drop for RunPidGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpdateMode {
+    Auto,
+    Notify,
+    Off,
+}
+
+impl UpdateMode {
+    fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" | "on" | "true" | "1" => Some(Self::Auto),
+            "notify" | "check" => Some(Self::Notify),
+            "off" | "false" | "0" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Notify => "notify",
+            Self::Off => "off",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingVerify {
+    from_version: String,
+    to_version: String,
+    to_tag: String,
+    backup_path: String,
+    started_at_unix: u64,
+    boot_attempts: u32,
+    port_attempts: std::collections::BTreeMap<String, u32>,
+}
+
+impl PendingVerify {
+    fn to_json(&self) -> Value {
+        let mut obj = Map::new();
+        obj.insert("from_version".into(), json!(self.from_version));
+        obj.insert("to_version".into(), json!(self.to_version));
+        obj.insert("to_tag".into(), json!(self.to_tag));
+        obj.insert("backup_path".into(), json!(self.backup_path));
+        obj.insert("started_at_unix".into(), json!(self.started_at_unix));
+        obj.insert("boot_attempts".into(), json!(self.boot_attempts));
+        if !self.port_attempts.is_empty() {
+            let ports: Map<String, Value> = self
+                .port_attempts
+                .iter()
+                .map(|(k, v)| (k.clone(), json!(*v)))
+                .collect();
+            obj.insert("port_attempts".into(), Value::Object(ports));
+        }
+        Value::Object(obj)
+    }
+
+    fn from_json(v: &Value) -> Option<Self> {
+        let mut port_attempts = std::collections::BTreeMap::new();
+        if let Some(Value::Object(map)) = v.get("port_attempts") {
+            for (k, val) in map {
+                if let Some(n) = val.as_u64() {
+                    port_attempts.insert(k.clone(), n as u32);
+                }
+            }
+        }
+        Some(Self {
+            from_version: vstr(v, "from_version")?.to_string(),
+            to_version: vstr(v, "to_version")?.to_string(),
+            to_tag: vstr(v, "to_tag")?.to_string(),
+            backup_path: vstr(v, "backup_path")?.to_string(),
+            started_at_unix: v.get("started_at_unix").and_then(Value::as_u64)?,
+            boot_attempts: v.get("boot_attempts").and_then(Value::as_u64).unwrap_or(0) as u32,
+            port_attempts,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct UpdateState {
+    mode: Option<UpdateMode>,
+    interval_secs: Option<u64>,
+    etag: Option<String>,
+    last_check_unix: Option<u64>,
+    latest_tag: Option<String>,
+    last_error: Option<String>,
+    failed_tag: Option<String>,
+    failed_at_unix: Option<u64>,
+    pending_verify: Option<PendingVerify>,
+}
+
+impl UpdateState {
+    fn to_json(&self) -> Value {
+        let mut obj = Map::new();
+        if let Some(m) = self.mode {
+            obj.insert("mode".into(), json!(m.as_str()));
+        }
+        if let Some(i) = self.interval_secs {
+            obj.insert("interval_secs".into(), json!(i));
+        }
+        if let Some(ref e) = self.etag {
+            obj.insert("etag".into(), json!(e));
+        }
+        if let Some(t) = self.last_check_unix {
+            obj.insert("last_check_unix".into(), json!(t));
+        }
+        if let Some(ref l) = self.latest_tag {
+            obj.insert("latest_tag".into(), json!(l));
+        }
+        if let Some(ref e) = self.last_error {
+            obj.insert("last_error".into(), json!(e));
+        }
+        if let Some(ref ft) = self.failed_tag {
+            obj.insert("failed_tag".into(), json!(ft));
+        }
+        if let Some(fa) = self.failed_at_unix {
+            obj.insert("failed_at_unix".into(), json!(fa));
+        }
+        if let Some(ref pv) = self.pending_verify {
+            obj.insert("pending_verify".into(), pv.to_json());
+        }
+        Value::Object(obj)
+    }
+
+    fn from_json(v: &Value) -> Self {
+        Self {
+            mode: vstr(v, "mode").and_then(UpdateMode::parse),
+            interval_secs: v.get("interval_secs").and_then(Value::as_u64),
+            etag: vstr(v, "etag").map(str::to_string),
+            last_check_unix: v.get("last_check_unix").and_then(Value::as_u64),
+            latest_tag: vstr(v, "latest_tag").map(str::to_string),
+            last_error: vstr(v, "last_error").map(str::to_string),
+            failed_tag: vstr(v, "failed_tag").map(str::to_string),
+            failed_at_unix: v.get("failed_at_unix").and_then(Value::as_u64),
+            pending_verify: v.get("pending_verify").and_then(PendingVerify::from_json),
+        }
+    }
+
+    fn is_in_cooldown(&self, tag: &str, now: u64) -> bool {
+        matches!(
+            (&self.failed_tag, self.failed_at_unix),
+            (Some(ft), Some(fa)) if ft == tag && now.saturating_sub(fa) < UPDATE_FAIL_COOLDOWN_SECS
+        )
+    }
+}
+
+fn load_update_state() -> UpdateState {
+    std::fs::read_to_string(update_state_path())
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .map(|v| UpdateState::from_json(&v))
+        .unwrap_or_default()
+}
+
+fn save_update_state(state: &UpdateState) -> std::io::Result<()> {
+    let mut text = serde_json::to_string_pretty(&state.to_json()).unwrap_or_else(|_| "{}".into());
+    text.push('\n');
+    write_atomic_file(&update_state_path(), text.as_bytes(), 0o600)
+}
+
+struct UpdateLock {
+    path: PathBuf,
+}
+
+impl UpdateLock {
+    fn acquire() -> Result<Self, String> {
+        let path = update_lock_path();
+        let parent = path
+            .parent()
+            .ok_or_else(|| "invalid update lock path".to_string())?;
+        std::fs::create_dir_all(parent).map_err(|e| format!("cannot create config dir: {}", e))?;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = parent.join(format!(".update.lock.tmp.{}.{}", std::process::id(), nanos));
+        let payload = format!("{}\n{}\n", std::process::id(), now_secs());
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .map_err(|e| format!("could not create lock temp file: {}", e))?;
+            if let Err(e) = f.write_all(payload.as_bytes()).and_then(|_| f.sync_all()) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("could not write lock temp file: {}", e));
+            }
+        }
+        let res = (|| {
+            for attempt in 0..2 {
+                match std::fs::hard_link(&tmp, &path) {
+                    Ok(()) => return Ok(Self { path: path.clone() }),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt == 0 => {
+                        if is_lock_stale(&path) {
+                            let _ = std::fs::remove_file(&path);
+                            continue;
+                        }
+                        return Err("another update is already in progress".into());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        return Err("another update is already in progress".into());
+                    }
+                    Err(e) => {
+                        return Err(format!("could not acquire update lock: {}", e));
+                    }
+                }
+            }
+            Err("another update is already in progress".into())
+        })();
+        let _ = std::fs::remove_file(&tmp);
+        res
+    }
+}
+
+impl Drop for UpdateLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn is_lock_stale(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let mut lines = text.lines();
+    let pid = lines.next().and_then(|s| s.trim().parse::<u32>().ok()).filter(|&p| p > 0);
+    let ts = lines.next().and_then(|s| s.trim().parse::<u64>().ok()).filter(|&t| t > 0);
+    let (Some(pid), Some(ts)) = (pid, ts) else {
+        let mtime_old = std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
+            .map(|d| d.as_secs() > UNPARSEABLE_LOCK_GRACE_SECS)
+            .unwrap_or(false);
+        return mtime_old;
+    };
+    if now_secs().saturating_sub(ts) > UPDATE_LOCK_STALE_SECS {
+        return true;
+    }
+    #[cfg(unix)]
+    if !sys::pid_alive(pid) {
+        return true;
+    }
+    false
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UpdatePolicy {
+    mode: UpdateMode,
+    reason: Option<String>,
+    interval_secs: u64,
+}
+
+fn has_custom_update_api() -> bool {
+    std::env::var("VIBE_PROXY_UPDATE_API_URL")
+        .ok()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+}
+
+fn clamp_update_interval(secs: u64) -> u64 {
+    if has_custom_update_api() {
+        secs.max(1)
+    } else {
+        secs.max(MIN_UPDATE_INTERVAL_SECS)
+    }
+}
+
+fn in_container() -> bool {
+    Path::new("/.dockerenv").exists()
+        || Path::new("/run/.containerenv").exists()
+        || std::env::var_os("KUBERNETES_SERVICE_HOST").is_some()
+}
+
+fn resolve_update_policy(exe: &Path, state: &UpdateState) -> UpdatePolicy {
+    let env_raw = std::env::var("VIBE_PROXY_AUTO_UPDATE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let env_mode = env_raw.as_deref().and_then(UpdateMode::parse);
+    let env_forced_auto = matches!(env_mode, Some(UpdateMode::Auto));
+    let mut mode = env_mode.or(state.mode).unwrap_or(UpdateMode::Auto);
+    let mut reason: Option<String> = None;
+
+    let raw_interval = std::env::var("VIBE_PROXY_UPDATE_INTERVAL")
+        .ok()
+        .and_then(|s| parse_duration_secs(&s))
+        .or(state.interval_secs)
+        .unwrap_or(DEFAULT_UPDATE_INTERVAL_SECS);
+    let interval_secs = clamp_update_interval(raw_interval);
+
+    if mode != UpdateMode::Off && !env_forced_auto {
+        if in_container() {
+            return UpdatePolicy {
+                mode: UpdateMode::Off,
+                reason: Some("container — update image instead".into()),
+                interval_secs,
+            };
+        }
+        if cfg!(debug_assertions) {
+            return UpdatePolicy {
+                mode: UpdateMode::Off,
+                reason: Some("debug build".into()),
+                interval_secs,
+            };
+        }
+        if asset_name().is_none() {
+            return UpdatePolicy {
+                mode: UpdateMode::Off,
+                reason: Some("no prebuilt binary for this platform".into()),
+                interval_secs,
+            };
+        }
+        #[cfg(unix)]
+        if mode == UpdateMode::Auto {
+            let writable = exe.parent().map(sys::is_dir_writable).unwrap_or(false);
+            if !writable {
+                mode = UpdateMode::Notify;
+                reason = Some("binary directory not writable".into());
+            }
+        }
+    } else if mode == UpdateMode::Off {
+        if matches!(env_mode, Some(UpdateMode::Off)) {
+            reason = Some("disabled via VIBE_PROXY_AUTO_UPDATE".into());
+        } else {
+            reason = Some("disabled by config".into());
+        }
+    }
+
+    UpdatePolicy { mode, reason, interval_secs }
+}
+
+fn update_api_base() -> String {
+    std::env::var("VIBE_PROXY_UPDATE_API_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "https://api.github.com".into())
+}
+
+fn github_token() -> Option<String> {
+    std::env::var("VIBE_PROXY_GITHUB_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn should_send_github_token(url: &str, api_base: &str) -> bool {
+    let (Ok(u), Ok(a)) = (parse_upstream(url), parse_upstream(api_base)) else {
+        return false;
+    };
+    let same_origin =
+        u.scheme == a.scheme && u.port == a.port && u.tcp_host.eq_ignore_ascii_case(&a.tcp_host);
+    let default_github = !has_custom_update_api()
+        && u.scheme == "https"
+        && u.port == 443
+        && matches!(u.tcp_host.to_ascii_lowercase().as_str(), "api.github.com" | "github.com");
+    same_origin || default_github
+}
+
+fn requires_checksums(ver: &SemVer) -> bool {
+    *ver > SemVer { major: 0, minor: 1, patch: 0, pre: None }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StageError {
+    Transient(String),
+    Permanent(String),
+}
+
+impl StageError {
+    fn message(&self) -> &str {
+        match self {
+            Self::Transient(s) | Self::Permanent(s) => s,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ReleaseInfo {
+    tag: String,
+    version: SemVer,
+    asset_name: String,
+    asset_url: String,
+    checksums_url: Option<String>,
+    etag: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+enum CheckOutcome {
+    NotModified,
+    NotReady { tag: String, etag: Option<String> },
+    Found(ReleaseInfo),
+}
+
+fn check_latest_release(etag: Option<&str>) -> Result<CheckOutcome, String> {
+    let api_base = update_api_base();
+    let url = format!("{}/repos/{}/releases/latest", api_base, REPO);
+    let mut extra = Vec::new();
+    if let Some(e) = etag.filter(|s| !s.is_empty()) {
+        extra.push(("If-None-Match", e));
+    }
+    let bearer = github_token().filter(|_| should_send_github_token(&url, &api_base));
+    let (status, headers, body) = http_request_full("GET", &url, None, bearer.as_deref(), &extra)
+        .map_err(|e| format!("could not reach GitHub: {}", e))?;
+    if status == 304 {
+        return Ok(CheckOutcome::NotModified);
+    }
+    if status != 200 {
+        return Err(format!("GitHub API returned HTTP {}", status));
+    }
+    let v: Value = serde_json::from_slice(&body)
+        .map_err(|_| "invalid JSON from GitHub releases API".to_string())?;
+    if v.get("draft").and_then(Value::as_bool) == Some(true)
+        || v.get("prerelease").and_then(Value::as_bool) == Some(true)
+    {
+        return Err("latest release is draft or prerelease".into());
+    }
+    let tag = v
+        .get("tag_name")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "release missing tag_name".to_string())?;
+    let version = SemVer::parse(&tag)
+        .ok_or_else(|| format!("invalid release version tag: {}", tag))?;
+    let resp_etag = header_get(&headers, "etag").map(str::to_string);
+    let target_asset = asset_name().ok_or_else(|| {
+        format!(
+            "no prebuilt binary for {}/{}",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        )
+    })?;
+
+    let mut asset_url: Option<String> = None;
+    let mut checksums_url: Option<String> = None;
+    let Some(arr) = v.get("assets").and_then(Value::as_array) else {
+        return Ok(CheckOutcome::NotReady { tag, etag: resp_etag });
+    };
+    if arr.is_empty() {
+        return Ok(CheckOutcome::NotReady { tag, etag: resp_etag });
+    }
+    for item in arr {
+        let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+        let dl = item.get("browser_download_url").and_then(Value::as_str);
+        if name == target_asset {
+            asset_url = dl.map(str::to_string);
+        } else if name == "SHA256SUMS" {
+            checksums_url = dl.map(str::to_string);
+        }
+    }
+    let Some(asset_url) = asset_url else {
+        return Ok(CheckOutcome::NotReady { tag, etag: resp_etag });
+    };
+    if !has_custom_update_api() && checksums_url.is_none() {
+        checksums_url = Some(format!(
+            "https://github.com/{}/releases/download/{}/SHA256SUMS",
+            REPO, tag
+        ));
+    }
+
+    Ok(CheckOutcome::Found(ReleaseInfo {
+        tag,
+        version,
+        asset_name: target_asset.to_string(),
+        asset_url,
+        checksums_url,
+        etag: resp_etag,
+    }))
+}
+
+fn is_valid_executable_magic(body: &[u8]) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        body.starts_with(&[0x7f, b'E', b'L', b'F'])
+    }
+    #[cfg(target_os = "macos")]
+    {
+        body.starts_with(&[0xcf, 0xfa, 0xed, 0xfe])
+            || body.starts_with(&[0xfe, 0xed, 0xfa, 0xcf])
+            || body.starts_with(&[0xca, 0xfe, 0xba, 0xbe])
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        !body.is_empty()
+    }
+}
+
+fn smoke_test_binary(path: &Path) -> Result<SemVer, String> {
+    let mut cmd = std::process::Command::new(path);
+    cmd.arg("--version")
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if let Some(p) = std::env::var_os("PATH") {
+        cmd.env("PATH", p);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to launch {}: {}", path.display(), e))?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let output = child
+                    .wait_with_output()
+                    .map_err(|e| format!("failed to read smoke-test output: {}", e))?;
+                if !status.success() {
+                    let err = String::from_utf8_lossy(&output.stderr);
+                    return Err(format!(
+                        "smoke test exited with {}{}",
+                        status,
+                        if err.trim().is_empty() { String::new() } else { format!(": {}", err.trim()) }
+                    ));
+                }
+                let out = String::from_utf8_lossy(&output.stdout);
+                let trimmed = out.trim();
+                let ver_str = trimmed
+                    .strip_prefix("vibe-proxy ")
+                    .ok_or_else(|| format!("unexpected --version output: {:?}", trimmed))?;
+                return SemVer::parse(ver_str)
+                    .ok_or_else(|| format!("invalid version in --version output: {:?}", ver_str));
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("smoke test timed out after 5s".into());
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                return Err(format!("smoke test wait error: {}", e));
+            }
+        }
+    }
+}
+
+struct StagedUpdate {
+    staged_path: PathBuf,
+    tag: String,
+    version: SemVer,
+    _lock: UpdateLock,
+}
+
+impl Drop for StagedUpdate {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.staged_path);
+    }
+}
+
+fn stage_release(info: &ReleaseInfo, exe: &Path, force: bool, lock: UpdateLock) -> Result<StagedUpdate, StageError> {
+    let api_base = update_api_base();
+    let bearer = github_token();
+    let asset_bearer = bearer.as_deref().filter(|_| should_send_github_token(&info.asset_url, &api_base));
+    let (status, body) = http_get_auth(&info.asset_url, asset_bearer)
+        .map_err(|e| StageError::Transient(format!("download failed: {}", e)))?;
+    match status {
+        200 => {}
+        404 | 408 | 429 | 500..=599 => {
+            return Err(StageError::Transient(format!("download returned HTTP {}", status)));
+        }
+        other => {
+            return Err(StageError::Permanent(format!("download returned HTTP {}", other)));
+        }
+    }
+    if body.is_empty() || body.len() > 128 * 1024 * 1024 {
+        return Err(StageError::Permanent(format!(
+            "downloaded binary has invalid size ({} bytes)",
+            body.len()
+        )));
+    }
+
+    let need_sums = requires_checksums(&info.version);
+    match info.checksums_url {
+        Some(ref sums_url) => {
+            let sums_bearer = bearer.as_deref().filter(|_| should_send_github_token(sums_url, &api_base));
+            let (cstatus, cbody) = http_get_auth(sums_url, sums_bearer)
+                .map_err(|e| StageError::Transient(format!("checksum download failed: {}", e)))?;
+            match cstatus {
+                200 => {
+                    let text = String::from_utf8_lossy(&cbody);
+                    let expected = parse_sha256sums(&text, &info.asset_name)
+                        .ok_or_else(|| StageError::Permanent(format!("SHA256SUMS missing entry for {}", info.asset_name)))?;
+                    let actual = sha256_hex(&body);
+                    if actual != expected {
+                        return Err(StageError::Permanent(format!(
+                            "SHA-256 mismatch for {} (expected {}, got {})",
+                            info.asset_name, expected, actual
+                        )));
+                    }
+                }
+                404 if !need_sums => {} // legacy <= v0.1.0 releases published before SHA256SUMS
+                404 => {
+                    return Err(StageError::Permanent(
+                        "SHA256SUMS not found (HTTP 404) — refusing unverified install".into(),
+                    ));
+                }
+                408 | 429 | 500..=599 => {
+                    return Err(StageError::Transient(format!("checksum download returned HTTP {}", cstatus)));
+                }
+                other => {
+                    return Err(StageError::Permanent(format!("checksum download returned HTTP {}", other)));
+                }
+            }
+        }
+        None if need_sums => {
+            return Err(StageError::Permanent("release is missing required SHA256SUMS".into()));
+        }
+        None => {}
+    }
+
+    if !is_valid_executable_magic(&body) {
+        return Err(StageError::Permanent(
+            "downloaded file is not a valid executable for this OS — aborting".into(),
+        ));
+    }
+
+    let parent = exe.parent().unwrap_or_else(|| Path::new("."));
+    let staged_path = parent.join(format!(".vibe-proxy.new.{}", std::process::id()));
+    write_atomic_file(&staged_path, &body, 0o755)
+        .map_err(|e| StageError::Permanent(format!("could not write {}: {}", staged_path.display(), e)))?;
+
+    let staged_ver = match smoke_test_binary(&staged_path) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = std::fs::remove_file(&staged_path);
+            return Err(StageError::Permanent(e));
+        }
+    };
+
+    if !force {
+        if let Some(current_ver) = SemVer::parse(VERSION) {
+            if staged_ver <= current_ver {
+                let _ = std::fs::remove_file(&staged_path);
+                return Err(StageError::Permanent(format!(
+                    "staged binary version ({}.{}.{}) is not newer than current ({})",
+                    staged_ver.major, staged_ver.minor, staged_ver.patch, VERSION
+                )));
+            }
+        }
+    }
+
+    Ok(StagedUpdate {
+        staged_path,
+        tag: info.tag.clone(),
+        version: staged_ver,
+        _lock: lock,
+    })
+}
+
+fn commit_staged_binary(exe: &Path, staged: &Path) -> Result<PathBuf, String> {
+    let backup = backup_path_for(exe);
+    if exe.exists() {
+        let cur_bytes = std::fs::read(exe)
+            .map_err(|e| format!("could not read current binary {}: {}", exe.display(), e))?;
+        write_atomic_file(&backup, &cur_bytes, 0o755)
+            .map_err(|e| format!("could not write backup {}: {}", backup.display(), e))?;
+    }
+    std::fs::rename(staged, exe)
+        .map_err(|e| format!("could not replace {}: {}", exe.display(), e))?;
+    Ok(backup)
+}
+
+fn rollback_binary(exe: &Path) -> Result<SemVer, String> {
+    let backup = backup_path_for(exe);
+    if !backup.exists() {
+        return Err(format!("no previous version backup found at {}", backup.display()));
+    }
+    let ver = smoke_test_binary(&backup)
+        .map_err(|e| format!("backup {} failed smoke test: {}", backup.display(), e))?;
+    let bytes = std::fs::read(&backup)
+        .map_err(|e| format!("could not read backup {}: {}", backup.display(), e))?;
+    write_atomic_file(exe, &bytes, 0o755)
+        .map_err(|e| format!("could not restore {}: {}", exe.display(), e))?;
+    Ok(ver)
+}
+
+fn format_duration_compact(secs: u64) -> String {
+    if secs >= 86400 && secs % 86400 == 0 {
+        format!("{}d", secs / 86400)
+    } else if secs >= 3600 && secs % 3600 == 0 {
+        format!("{}h", secs / 3600)
+    } else if secs >= 60 && secs % 60 == 0 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{}s", secs)
+    }
+}
+
+fn format_age_ago(now: u64, then: u64) -> String {
+    let diff = now.saturating_sub(then);
+    if diff < 60 {
+        format!("{}s ago", diff)
+    } else if diff < 3600 {
+        format!("{}m ago", diff / 60)
+    } else if diff < 86400 {
+        format!("{}h ago", diff / 3600)
+    } else {
+        format!("{}d ago", diff / 86400)
+    }
+}
+
+fn format_update_summary(exe: &Path, state: &UpdateState) -> String {
+    let policy = resolve_update_policy(exe, state);
+    let mut parts = vec![policy.mode.as_str().to_string()];
+    if policy.mode != UpdateMode::Off {
+        parts.push(format!("every {}", format_duration_compact(policy.interval_secs)));
+    }
+    if let Some(ref reason) = policy.reason {
+        parts.push(reason.clone());
+    }
+    if let Some(checked) = state.last_check_unix {
+        let ago = format_age_ago(now_secs(), checked);
+        match (&state.latest_tag, &state.last_error) {
+            (_, Some(err)) if !err.is_empty() => {
+                parts.push(format!("last check {} (error: {})", ago, err));
+            }
+            (Some(tag), _) => {
+                let cmp = SemVer::parse(tag).zip(SemVer::parse(VERSION));
+                if matches!(cmp, Some((l, c)) if l > c) {
+                    parts.push(format!("update available: {} (checked {})", tag, ago));
+                } else {
+                    parts.push(format!("up to date ({}, checked {})", tag, ago));
+                }
+            }
+            (None, _) => parts.push(format!("checked {}", ago)),
+        }
+    }
+    parts.join(" · ")
+}
+
+fn reload_running_proxy(exe: &Path) {
+    let mut signalled_any = false;
+    #[cfg(unix)]
+    {
+        let mut seen = std::collections::BTreeSet::new();
+        for (pid, _port, recorded_exe) in collect_live_run_pids(true) {
+            if pid != std::process::id() && recorded_exe == exe && seen.insert(pid) {
+                if sys::send_reload_signal(pid) {
+                    println!("✓ signalled running proxy (pid {}) for zero-downtime reload", pid);
+                    signalled_any = true;
+                }
+            }
+        }
+    }
+    if !signalled_any && service_active() {
         match systemctl(&["--user", "restart", SERVICE_NAME]) {
             Some(o) if o.status.success() => println!("✓ service restarted"),
             Some(o) => eprintln!("⚠ service restart failed: {}", String::from_utf8_lossy(&o.stderr).trim()),
             None => {}
         }
     }
-    println!("✓ updated {} → {}", VERSION, latest);
+}
+
+fn print_auto_status(exe: &Path) {
+    let state = load_update_state();
+    let policy = resolve_update_policy(exe, &state);
+    println!("mode     : {}", policy.mode.as_str());
+    println!("interval : {}", format_duration_compact(policy.interval_secs));
+    if let Some(ref reason) = policy.reason {
+        println!("note     : {}", reason);
+    }
+    if let Some(t) = state.last_check_unix {
+        println!("checked  : {}", format_age_ago(now_secs(), t));
+    }
+    if let Some(ref tag) = state.latest_tag {
+        println!("latest   : {}", tag);
+    }
+    let backup = backup_path_for(exe);
+    if backup.exists() {
+        println!("backup   : {}", backup.display());
+    }
+    if let Some(ref ft) = state.failed_tag {
+        println!("failed   : {}", ft);
+    }
+    if let Some(ref err) = state.last_error {
+        println!("error    : {}", err);
+    }
+}
+
+fn cmd_update(args: &[String]) {
+    if let Err(code) = run_update_cmd(args) {
+        std::process::exit(code);
+    }
+}
+
+fn run_update_cmd(args: &[String]) -> Result<(), i32> {
+    let exe = binary_path();
+    let sub = args.first().map(String::as_str);
+
+    if matches!(sub, Some("auto")) {
+        match args.get(1).map(String::as_str) {
+            None | Some("status") => {
+                print_auto_status(&exe);
+                return Ok(());
+            }
+            Some(val) => match UpdateMode::parse(val) {
+                Some(m) => {
+                    let mut st = load_update_state();
+                    st.mode = Some(m);
+                    if let Err(e) = save_update_state(&st) {
+                        eprintln!("failed to save {}: {}", update_state_path().display(), e);
+                        return Err(1);
+                    }
+                    println!("✓ auto-update mode: {}", m.as_str());
+                    if m != UpdateMode::Off && !collect_live_run_pids(false).is_empty() {
+                        println!("  note: if the running proxy started in 'off' mode, restart it once to start the background updater");
+                    }
+                    return Ok(());
+                }
+                None => {
+                    eprintln!("unknown auto-update mode: {} (use on, notify, off, or status)", val);
+                    return Err(2);
+                }
+            },
+        }
+    }
+
+    if matches!(sub, Some("interval")) {
+        let Some(raw) = args.get(1) else {
+            eprintln!("usage: vibe-proxy update interval <duration>  (e.g. 30m, 6h, 1d)");
+            return Err(2);
+        };
+        let Some(secs) = parse_duration_secs(raw) else {
+            eprintln!("invalid duration: {} (examples: 30m, 6h, 1d)", raw);
+            return Err(2);
+        };
+        let clamped = clamp_update_interval(secs);
+        let mut st = load_update_state();
+        st.interval_secs = Some(clamped);
+        if let Err(e) = save_update_state(&st) {
+            eprintln!("failed to save {}: {}", update_state_path().display(), e);
+            return Err(1);
+        }
+        if clamped != secs {
+            println!("✓ update interval: {} (minimum)", format_duration_compact(clamped));
+        } else {
+            println!("✓ update interval: {}", format_duration_compact(clamped));
+        }
+        return Ok(());
+    }
+
+    if matches!(sub, Some("rollback")) {
+        let _lock = UpdateLock::acquire().map_err(|e| {
+            eprintln!("✗ {}", e);
+            1
+        })?;
+        let ver = rollback_binary(&exe).map_err(|e| {
+            eprintln!("✗ {}", e);
+            1
+        })?;
+        let mut st = load_update_state();
+        st.pending_verify = None;
+        st.last_error = None;
+        let _ = save_update_state(&st);
+        drop(_lock);
+        reload_running_proxy(&exe);
+        println!("✓ rolled back to {}.{}.{}", ver.major, ver.minor, ver.patch);
+        return Ok(());
+    }
+
+    let check_only = args.iter().any(|a| a == "--check" || a == "check");
+    let force = args.iter().any(|a| a == "--force");
+
+    if let Some(bad) = args.iter().find(|a| !matches!(a.as_str(), "--check" | "check" | "--force")) {
+        eprintln!("unknown update option: {}", bad);
+        eprintln!("usage: vibe-proxy update [--check | --force | rollback | auto [on|off|notify|status] | interval <dur>]");
+        return Err(2);
+    }
+
+    if !check_only && in_container() && !force {
+        eprintln!("vibe-proxy is running in a container — pull the updated container image instead");
+        return Err(1);
+    }
+
+    println!("current  : {}", VERSION);
+    let mut state = load_update_state();
+
+    if check_only {
+        match check_latest_release(state.etag.as_deref()) {
+            Ok(CheckOutcome::NotModified) => {
+                state.last_check_unix = Some(now_secs());
+                state.last_error = None;
+                let _ = save_update_state(&state);
+                let cached_tag = state.latest_tag.as_deref().unwrap_or(VERSION);
+                println!("latest   : {} (cached)", cached_tag.trim_start_matches('v'));
+                let is_newer = SemVer::parse(cached_tag)
+                    .zip(SemVer::parse(VERSION))
+                    .map(|(l, c)| l > c)
+                    .unwrap_or(false);
+                if is_newer {
+                    println!("update available: {} (run `vibe-proxy update` to install)", cached_tag);
+                } else {
+                    println!("✓ already up to date");
+                }
+            }
+            Ok(CheckOutcome::NotReady { tag, etag }) => {
+                state.last_check_unix = Some(now_secs());
+                state.latest_tag = Some(tag.clone());
+                if let Some(e) = etag {
+                    state.etag = Some(e);
+                }
+                state.last_error = None;
+                let _ = save_update_state(&state);
+                println!("latest   : {} (assets still uploading — try again shortly)", tag.trim_start_matches('v'));
+            }
+            Ok(CheckOutcome::Found(info)) => {
+                state.last_check_unix = Some(now_secs());
+                state.latest_tag = Some(info.tag.clone());
+                if let Some(ref e) = info.etag {
+                    state.etag = Some(e.clone());
+                }
+                state.last_error = None;
+                let _ = save_update_state(&state);
+                println!("latest   : {}", info.tag.trim_start_matches('v'));
+                if matches!(SemVer::parse(VERSION), Some(cur) if info.version > cur) {
+                    println!("update available: {} (run `vibe-proxy update` to install)", info.tag);
+                } else {
+                    println!("✓ already up to date");
+                }
+            }
+            Err(e) => {
+                state.last_check_unix = Some(now_secs());
+                state.last_error = Some(e.clone());
+                let _ = save_update_state(&state);
+                eprintln!("{}", e);
+                return Err(1);
+            }
+        }
+        return Ok(());
+    }
+
+    let info = match check_latest_release(None) {
+        Ok(CheckOutcome::Found(info)) => info,
+        Ok(CheckOutcome::NotReady { tag, .. }) => {
+            eprintln!("release {} does not have a binary for your platform yet — try again shortly", tag);
+            return Err(1);
+        }
+        Ok(CheckOutcome::NotModified) => unreachable!(),
+        Err(e) => {
+            eprintln!("{}", e);
+            eprintln!(
+                "run the installer instead: curl -sSf https://raw.githubusercontent.com/{}/main/install.sh | bash",
+                REPO
+            );
+            return Err(1);
+        }
+    };
+
+    let latest_ver_str = info.tag.trim_start_matches('v');
+    println!("latest   : {}", latest_ver_str);
+    if !force && matches!(SemVer::parse(VERSION), Some(cur) if info.version <= cur) {
+        state.last_check_unix = Some(now_secs());
+        state.latest_tag = Some(info.tag.clone());
+        if let Some(ref e) = info.etag {
+            state.etag = Some(e.clone());
+        }
+        state.last_error = None;
+        let _ = save_update_state(&state);
+        println!("✓ already up to date");
+        return Ok(());
+    }
+
+    let lock = UpdateLock::acquire().map_err(|e| {
+        eprintln!("✗ {}", e);
+        1
+    })?;
+    print!("downloading & verifying {} … ", info.asset_name);
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    let staged = stage_release(&info, &exe, force, lock).map_err(|e| {
+        println!("failed");
+        eprintln!("✗ {}", e.message());
+        1
+    })?;
+    println!("ok");
+
+    let backup = commit_staged_binary(&exe, &staged.staged_path).map_err(|e| {
+        eprintln!("✗ {}", e);
+        1
+    })?;
+    let to_version = format!(
+        "{}.{}.{}",
+        staged.version.major, staged.version.minor, staged.version.patch
+    );
+    drop(staged);
+
+    state.last_check_unix = Some(now_secs());
+    state.latest_tag = Some(info.tag.clone());
+    if let Some(ref e) = info.etag {
+        state.etag = Some(e.clone());
+    }
+    state.failed_tag = None;
+    state.failed_at_unix = None;
+    state.last_error = None;
+    state.pending_verify = Some(PendingVerify {
+        from_version: VERSION.to_string(),
+        to_version,
+        to_tag: info.tag.clone(),
+        backup_path: backup.display().to_string(),
+        started_at_unix: now_secs(),
+        boot_attempts: 0,
+        port_attempts: std::collections::BTreeMap::new(),
+    });
+    let _ = save_update_state(&state);
+
+    reload_running_proxy(&exe);
+    println!("✓ updated {} → {} (backup: {})", VERSION, info.tag, backup.display());
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -3968,27 +5422,295 @@ fn cmd_health() {
     }
 }
 
-/// SIGTERM·SIGINT 에 바로 종료. 컨테이너에서 PID 1 은 핸들러가 없는 시그널을 커널이 무시하므로
-/// 이게 없으면 `docker stop` 이 유예 시간(10초)을 다 기다린 뒤 SIGKILL 로 끝난다.
-/// 종료 코드는 시그널로 죽었을 때와 같은 128+signum.
-#[cfg(unix)]
-fn exit_on_term_signals() {
-    extern "C" {
-        fn signal(signum: i32, handler: usize) -> usize;
-        fn _exit(code: i32) -> !;
+const STOP_NONE: u8 = 0;
+const STOP_EXIT: u8 = 1;
+const STOP_RELOAD: u8 = 2;
+
+static ACTIVE_CONNS: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_REQUESTS: AtomicUsize = AtomicUsize::new(0);
+static STOP_MODE: AtomicU8 = AtomicU8::new(STOP_NONE);
+static STOP_SIGNAL: AtomicI32 = AtomicI32::new(15);
+static WAKEUP_WR_FD: AtomicI32 = AtomicI32::new(-1);
+
+enum CutoverResult {
+    Busy,
+    Failed(String),
+}
+
+struct CutoverSlot {
+    staged: Option<StagedUpdate>,
+    result: Option<CutoverResult>,
+}
+
+static CUTOVER_LOCK: Mutex<CutoverSlot> = Mutex::new(CutoverSlot { staged: None, result: None });
+static CUTOVER_CV: Condvar = Condvar::new();
+static SLEEP_LOCK: Mutex<()> = Mutex::new(());
+static SLEEP_CV: Condvar = Condvar::new();
+
+struct ConnGuard;
+impl ConnGuard {
+    fn enter() -> Self {
+        ACTIVE_CONNS.fetch_add(1, Ordering::SeqCst);
+        Self
     }
-    extern "C" fn on_signal(signum: i32) {
-        unsafe { _exit(128 + signum) }
+}
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        ACTIVE_CONNS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct RequestGuard;
+impl RequestGuard {
+    fn enter() -> Self {
+        ACTIVE_REQUESTS.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+impl Drop for RequestGuard {
+    fn drop(&mut self) {
+        ACTIVE_REQUESTS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[cfg(unix)]
+fn install_signal_handlers() {
+    extern "C" fn on_term(signum: i32) {
+        if STOP_MODE.load(Ordering::Acquire) == STOP_EXIT {
+            unsafe { sys::_exit(128 + signum) }
+        }
+        STOP_SIGNAL.store(signum, Ordering::Release);
+        STOP_MODE.store(STOP_EXIT, Ordering::Release);
+        sys::notify_fd(WAKEUP_WR_FD.load(Ordering::Acquire));
+    }
+    extern "C" fn on_usr1(_signum: i32) {
+        if STOP_MODE
+            .compare_exchange(STOP_NONE, STOP_RELOAD, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            sys::notify_fd(WAKEUP_WR_FD.load(Ordering::Acquire));
+        }
     }
     unsafe {
-        signal(15 /* SIGTERM */, on_signal as *const () as usize);
-        signal(2 /* SIGINT */, on_signal as *const () as usize);
+        sys::signal(sys::SIGTERM, on_term as *const () as usize);
+        sys::signal(sys::SIGINT, on_term as *const () as usize);
+        sys::signal(sys::SIGUSR1, on_usr1 as *const () as usize);
+    }
+}
+
+fn sleep_interruptible(secs: u64) -> bool {
+    let target = Duration::from_secs(secs);
+    let started = std::time::Instant::now();
+    let mut guard = SLEEP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if STOP_MODE.load(Ordering::Acquire) == STOP_EXIT {
+            return false;
+        }
+        let elapsed = started.elapsed();
+        if elapsed >= target {
+            return true;
+        }
+        let rem = (target - elapsed).min(Duration::from_secs(5));
+        let (g, _) = SLEEP_CV.wait_timeout(guard, rem).unwrap_or_else(|e| e.into_inner());
+        guard = g;
+    }
+}
+
+fn wait_idle_requests_or_exit(timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if STOP_MODE.load(Ordering::Acquire) == STOP_EXIT {
+            return false;
+        }
+        if ACTIVE_REQUESTS.load(Ordering::Acquire) == 0 {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn record_auto_update_failure(tag: &str, err: &str) {
+    let mut st = load_update_state();
+    st.failed_tag = Some(tag.to_string());
+    st.failed_at_unix = Some(now_secs());
+    st.last_error = Some(err.to_string());
+    let _ = save_update_state(&st);
+}
+
+fn auto_update_loop(exe: PathBuf) {
+    let init_delay = std::env::var("VIBE_PROXY_UPDATE_INITIAL_DELAY_SECS")
+        .ok()
+        .and_then(|s| parse_duration_secs(&s))
+        .unwrap_or(DEFAULT_UPDATE_INITIAL_DELAY_SECS);
+    if !sleep_interruptible(init_delay) {
+        return;
+    }
+
+    let mut last_notified_tag: Option<String> = None;
+    loop {
+        let mut state = load_update_state();
+        let policy = resolve_update_policy(&exe, &state);
+        let mut next_sleep = policy.interval_secs;
+        if policy.mode != UpdateMode::Off {
+            let cur_ver = SemVer::parse(VERSION);
+            match check_latest_release(state.etag.as_deref()) {
+                Ok(CheckOutcome::NotModified) => {
+                    state.last_check_unix = Some(now_secs());
+                    state.last_error = None;
+                    let _ = save_update_state(&state);
+                }
+                Ok(CheckOutcome::NotReady { tag, etag }) => {
+                    state.last_check_unix = Some(now_secs());
+                    state.latest_tag = Some(tag);
+                    if let Some(e) = etag {
+                        state.etag = Some(e);
+                    }
+                    state.last_error = None;
+                    let _ = save_update_state(&state);
+                    next_sleep = policy
+                        .interval_secs
+                        .min(if has_custom_update_api() { 2 } else { 300 });
+                }
+                Ok(CheckOutcome::Found(info)) => {
+                    state.last_check_unix = Some(now_secs());
+                    state.latest_tag = Some(info.tag.clone());
+                    if let Some(ref e) = info.etag {
+                        state.etag = Some(e.clone());
+                    }
+                    state.last_error = None;
+                    let _ = save_update_state(&state);
+
+                    let is_newer = matches!(&cur_ver, Some(c) if info.version > *c);
+                    if is_newer {
+                        if policy.mode == UpdateMode::Notify {
+                            if last_notified_tag.as_deref() != Some(info.tag.as_str()) {
+                                eprintln!(
+                                    "auto-update: {} available (run `vibe-proxy update` to install)",
+                                    info.tag
+                                );
+                                last_notified_tag = Some(info.tag.clone());
+                            }
+                        } else if !state.is_in_cooldown(&info.tag, now_secs()) {
+                            match UpdateLock::acquire()
+                                .map_err(StageError::Transient)
+                                .and_then(|lock| stage_release(&info, &exe, false, lock))
+                            {
+                                Err(StageError::Transient(e)) => {
+                                    eprintln!("auto-update: temporary failure for {}: {}", info.tag, e);
+                                    let mut st = load_update_state();
+                                    st.last_error = Some(e);
+                                    let _ = save_update_state(&st);
+                                    next_sleep = policy
+                                        .interval_secs
+                                        .min(if has_custom_update_api() { 2 } else { 300 });
+                                }
+                                Err(StageError::Permanent(e)) => {
+                                    eprintln!("auto-update: failed to stage {}: {}", info.tag, e);
+                                    record_auto_update_failure(&info.tag, &e);
+                                }
+                                Ok(staged) => {
+                                    {
+                                        let mut slot = CUTOVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                                        slot.staged = Some(staged);
+                                        slot.result = None;
+                                    }
+                                    let mut attempts = 0usize;
+                                    loop {
+                                        if !wait_idle_requests_or_exit(Duration::from_secs(60)) {
+                                            let mut slot = CUTOVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                                            slot.staged = None;
+                                            return;
+                                        }
+                                        {
+                                            let mut slot = CUTOVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                                            slot.result = None;
+                                        }
+                                        if STOP_MODE
+                                            .compare_exchange(STOP_NONE, STOP_RELOAD, Ordering::AcqRel, Ordering::Acquire)
+                                            .is_ok()
+                                        {
+                                            sys::notify_fd(WAKEUP_WR_FD.load(Ordering::Acquire));
+                                        }
+                                        let res = {
+                                            let mut slot = CUTOVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                                            while slot.result.is_none()
+                                                && STOP_MODE.load(Ordering::Acquire) != STOP_EXIT
+                                            {
+                                                slot = CUTOVER_CV.wait(slot).unwrap_or_else(|e| e.into_inner());
+                                            }
+                                            slot.result.take()
+                                        };
+                                        match res {
+                                            Some(CutoverResult::Busy) => {
+                                                attempts += 1;
+                                                if attempts >= 10 || !sleep_interruptible(60) {
+                                                    let mut slot = CUTOVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                                                    slot.staged = None;
+                                                    break;
+                                                }
+                                            }
+                                            Some(CutoverResult::Failed(err)) => {
+                                                let mut slot = CUTOVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                                                slot.staged = None;
+                                                record_auto_update_failure(&info.tag, &err);
+                                                break;
+                                            }
+                                            None => {
+                                                let mut slot = CUTOVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                                                slot.staged = None;
+                                                return;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    state.last_check_unix = Some(now_secs());
+                    state.last_error = Some(e);
+                    let _ = save_update_state(&state);
+                    next_sleep = policy
+                        .interval_secs
+                        .min(if has_custom_update_api() { 2 } else { 300 });
+                }
+            }
+        }
+        if !sleep_interruptible(next_sleep) {
+            return;
+        }
     }
 }
 
 fn run_proxy(args: &[String]) {
+    let orig_args: Vec<String> = std::env::args().collect();
+    let exe = binary_path();
+    let inherit_fd: Option<i32> = std::env::var("VIBE_PROXY_INHERIT_FD")
+        .ok()
+        .and_then(|s| s.trim().parse::<i32>().ok());
+    let updated_from = std::env::var("VIBE_PROXY_UPDATED_FROM")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    // Clear handoff env vars while still single-threaded so child processes
+    // (smoke_test_binary, systemctl) never inherit them.
+    std::env::remove_var("VIBE_PROXY_INHERIT_FD");
+    std::env::remove_var("VIBE_PROXY_UPDATED_FROM");
+
     #[cfg(unix)]
-    exit_on_term_signals();
+    let (rd_fd, wr_fd) = sys::make_wakeup_pipe().unwrap_or_else(|e| {
+        eprintln!("failed to create wakeup pipe: {}", e);
+        std::process::exit(1);
+    });
+    #[cfg(unix)]
+    {
+        WAKEUP_WR_FD.store(wr_fd, Ordering::Release);
+        install_signal_handlers();
+    }
+
     let host = flag_value(args, "--host")
         .or_else(|| std::env::var("VIBE_PROXY_HOST").ok())
         .unwrap_or_else(|| "127.0.0.1".into());
@@ -3996,48 +5718,409 @@ fn run_proxy(args: &[String]) {
         .or_else(|| std::env::var("PORT").ok())
         .and_then(|p| p.parse().ok())
         .unwrap_or(8788);
+    let port_key = port.to_string();
     let upstream = std::env::var("VIBE_PROXY_UPSTREAM")
         .unwrap_or_else(|_| "https://api.mistral.ai".into());
     let upstream = upstream.trim_end_matches('/').to_string();
 
-    let listener = match TcpListener::bind((host.as_str(), port)) {
-        Ok(l) => l,
-        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-            eprintln!("vibe-proxy bind {}:{} failed: address already in use", host, port);
-            if service_active() {
-                eprintln!("\nthe vibe-proxy service is already running — nothing to do.");
-                eprintln!("  status : vibe-proxy state");
-                eprintln!("  stop   : vibe-proxy off");
-                eprintln!("  second instance: vibe-proxy run --port 8789");
+    let health_window_secs = std::env::var("VIBE_PROXY_BOOT_VERIFY_SECS")
+        .ok()
+        .and_then(|s| parse_duration_secs(&s))
+        .unwrap_or(DEFAULT_BOOT_HEALTH_WINDOW_SECS);
+    let mut boot_verify_deadline: Option<std::time::Instant> = None;
+
+    let mut state = load_update_state();
+    if let Some(ref mut pv) = state.pending_verify {
+        let within_window = now_secs().saturating_sub(pv.started_at_unix) < BOOT_VERIFY_WINDOW_SECS;
+        if within_window && pv.to_version == VERSION {
+            if inherit_fd.is_none() {
+                let prev = pv
+                    .port_attempts
+                    .get(&port_key)
+                    .copied()
+                    .unwrap_or(if pv.port_attempts.is_empty() { pv.boot_attempts } else { 0 });
+                let attempts = prev.saturating_add(1);
+                pv.port_attempts.insert(port_key.clone(), attempts);
+                pv.boot_attempts = pv.boot_attempts.max(attempts);
+                let backup = PathBuf::from(&pv.backup_path);
+                let from_v = pv.from_version.clone();
+                let to_v = pv.to_version.clone();
+                let to_tag = pv.to_tag.clone();
+                let _ = save_update_state(&state);
+                if attempts >= 2 && backup.exists() && rollback_binary(&exe).is_ok() {
+                    state.failed_tag = Some(to_tag);
+                    state.failed_at_unix = Some(now_secs());
+                    state.last_error = Some(format!(
+                        "auto-rollback from v{} after repeated startup failure",
+                        to_v
+                    ));
+                    state.pending_verify = None;
+                    let _ = save_update_state(&state);
+                    eprintln!(
+                        "auto-update: v{} failed to start cleanly, rolled back to v{}",
+                        to_v, from_v
+                    );
+                    #[cfg(unix)]
+                    {
+                        let err = sys::execve_with_extra_env(
+                            &exe,
+                            &orig_args,
+                            &[
+                                ("VIBE_PROXY_INHERIT_FD", None),
+                                ("VIBE_PROXY_UPDATED_FROM", None),
+                            ],
+                        );
+                        eprintln!("rollback exec failed: {}", err);
+                    }
+                } else {
+                    boot_verify_deadline = Some(
+                        std::time::Instant::now() + Duration::from_secs(health_window_secs),
+                    );
+                }
             } else {
-                eprintln!("\nanother process is using this port. find it:");
-                eprintln!("  ss -tlnp | grep :{}", port);
-                eprintln!("or run on a different port: vibe-proxy run --port 8789");
+                // Inherited-FD handoff (SIGUSR1 / auto-update) stays at attempt 0
+                // while still keeping the post-bind health window to clear pending_verify.
+                boot_verify_deadline = Some(
+                    std::time::Instant::now() + Duration::from_secs(health_window_secs),
+                );
             }
-            std::process::exit(1);
+        } else if !within_window {
+            state.pending_verify = None;
+            let _ = save_update_state(&state);
         }
-        Err(e) => {
-            eprintln!("vibe-proxy bind {}:{} failed: {}", host, port, e);
-            std::process::exit(1);
+    }
+
+    #[cfg(unix)]
+    let listener = if let Some(fd) = inherit_fd {
+        use std::os::unix::io::FromRawFd;
+        let _ = sys::set_cloexec(fd, true);
+        unsafe { TcpListener::from_raw_fd(fd) }
+    } else {
+        match TcpListener::bind((host.as_str(), port)) {
+            Ok(l) => l,
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                eprintln!("vibe-proxy bind {}:{} failed: address already in use", host, port);
+                if service_active() {
+                    eprintln!("\nthe vibe-proxy service is already running — nothing to do.");
+                    eprintln!("  status : vibe-proxy state");
+                    eprintln!("  stop   : vibe-proxy off");
+                    eprintln!("  second instance: vibe-proxy run --port 8789");
+                } else {
+                    eprintln!("\nanother process is using this port. find it:");
+                    eprintln!("  ss -tlnp | grep :{}", port);
+                    eprintln!("or run on a different port: vibe-proxy run --port 8789");
+                }
+                std::process::exit(1);
+            }
+            Err(e) => {
+                eprintln!("vibe-proxy bind {}:{} failed: {}", host, port, e);
+                std::process::exit(1);
+            }
         }
     };
-    eprintln!("vibe-proxy {} listening on {}:{}", VERSION, host, port);
 
-    let upstream = Arc::new(upstream);
-    for stream in listener.incoming() {
-        let stream = match stream {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-        let upstream = Arc::clone(&upstream);
+    #[cfg(not(unix))]
+    let listener = TcpListener::bind((host.as_str(), port)).unwrap_or_else(|e| {
+        eprintln!("vibe-proxy bind {}:{} failed: {}", host, port, e);
+        std::process::exit(1);
+    });
+
+    if let Some(ref from) = updated_from {
+        eprintln!(
+            "vibe-proxy {} ready (updated from {}, zero-downtime handoff)",
+            VERSION, from
+        );
+    } else {
+        eprintln!("vibe-proxy {} listening on {}:{}", VERSION, host, port);
+    }
+
+    let actual_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
+    let pid_guard = RunPidGuard::acquire(&exe, actual_port);
+    let policy = resolve_update_policy(&exe, &state);
+    if policy.mode != UpdateMode::Off {
+        let exe_clone = exe.clone();
         let _ = std::thread::Builder::new()
             .stack_size(STACK_SIZE)
-            .spawn(move || {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    handle_connection(stream, &upstream)
-                }));
-            });
+            .spawn(move || auto_update_loop(exe_clone));
     }
+
+    let upstream = Arc::new(upstream);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let _ = listener.set_nonblocking(true);
+        let listener_fd = listener.as_raw_fd();
+
+        loop {
+            if let Some(deadline) = boot_verify_deadline {
+                if std::time::Instant::now() >= deadline && STOP_MODE.load(Ordering::Acquire) == STOP_NONE {
+                    let mut st = load_update_state();
+                    if st.pending_verify.as_ref().map(|p| p.to_version.as_str()) == Some(VERSION) {
+                        st.pending_verify = None;
+                        let _ = save_update_state(&st);
+                    }
+                    boot_verify_deadline = None;
+                }
+            }
+            let poll_timeout_ms = boot_verify_deadline
+                .map(|d| d.saturating_duration_since(std::time::Instant::now()).as_millis().min(i32::MAX as u128) as i32)
+                .unwrap_or(-1);
+
+            let mut listener_readable = false;
+            if STOP_MODE.load(Ordering::Acquire) == STOP_NONE {
+                let mut fds = [
+                    sys::PollFd { fd: listener_fd, events: sys::POLLIN, revents: 0 },
+                    sys::PollFd { fd: rd_fd, events: sys::POLLIN, revents: 0 },
+                ];
+                match sys::poll_fds(&mut fds, poll_timeout_ms) {
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => std::thread::sleep(Duration::from_millis(50)),
+                    Ok(_) => {
+                        listener_readable = (fds[0].revents & sys::POLLIN) != 0;
+                    }
+                }
+                if fds[1].revents != 0 {
+                    sys::drain_fd(rd_fd);
+                }
+            } else {
+                sys::drain_fd(rd_fd);
+            }
+
+            if let Some(deadline) = boot_verify_deadline {
+                if std::time::Instant::now() >= deadline && STOP_MODE.load(Ordering::Acquire) == STOP_NONE {
+                    let mut st = load_update_state();
+                    if st.pending_verify.as_ref().map(|p| p.to_version.as_str()) == Some(VERSION) {
+                        st.pending_verify = None;
+                        let _ = save_update_state(&st);
+                    }
+                    boot_verify_deadline = None;
+                }
+            }
+
+            let mode = STOP_MODE.load(Ordering::Acquire);
+            if mode == STOP_EXIT {
+                drop(listener);
+                SLEEP_CV.notify_all();
+                let deadline = std::time::Instant::now() + Duration::from_secs(8);
+                while ACTIVE_CONNS.load(Ordering::Acquire) > 0 && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                {
+                    let mut slot = CUTOVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                    slot.staged = None;
+                }
+                if boot_verify_deadline.is_some() {
+                    let mut st = load_update_state();
+                    if st.pending_verify.as_ref().map(|p| p.to_version.as_str()) == Some(VERSION) {
+                        st.pending_verify = None;
+                        let _ = save_update_state(&st);
+                    }
+                }
+                drop(pid_guard);
+                unsafe {
+                    sys::close(rd_fd);
+                    sys::close(wr_fd);
+                }
+                std::process::exit(128 + STOP_SIGNAL.load(Ordering::Acquire));
+            }
+
+            if mode == STOP_RELOAD {
+                let drain_secs = std::env::var("VIBE_PROXY_UPDATE_DRAIN_SECS")
+                    .ok()
+                    .and_then(|s| parse_duration_secs(&s))
+                    .unwrap_or(DEFAULT_UPDATE_DRAIN_SECS);
+                let deadline = std::time::Instant::now() + Duration::from_secs(drain_secs);
+                while ACTIVE_CONNS.load(Ordering::Acquire) > 0 {
+                    if STOP_MODE.load(Ordering::Acquire) == STOP_EXIT {
+                        break;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                if STOP_MODE.load(Ordering::Acquire) == STOP_EXIT {
+                    continue;
+                }
+                if ACTIVE_CONNS.load(Ordering::Acquire) > 0 {
+                    let active = ACTIVE_CONNS.load(Ordering::Acquire);
+                    {
+                        let mut slot = CUTOVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                        if slot.staged.is_some() {
+                            slot.result = Some(CutoverResult::Busy);
+                        }
+                        CUTOVER_CV.notify_all();
+                    }
+                    STOP_MODE.store(STOP_NONE, Ordering::Release);
+                    eprintln!(
+                        "auto-update: deferred cutover ({} active connections after {}s drain)",
+                        active, drain_secs
+                    );
+                    continue;
+                }
+
+                let staged_opt = {
+                    let mut slot = CUTOVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                    slot.staged.take()
+                };
+                let mut committed_tag: Option<String> = None;
+                if let Some(staged) = staged_opt {
+                    match commit_staged_binary(&exe, &staged.staged_path) {
+                        Ok(backup) => {
+                            let mut st = load_update_state();
+                            st.pending_verify = Some(PendingVerify {
+                                from_version: VERSION.to_string(),
+                                to_version: format!(
+                                    "{}.{}.{}",
+                                    staged.version.major, staged.version.minor, staged.version.patch
+                                ),
+                                to_tag: staged.tag.clone(),
+                                backup_path: backup.display().to_string(),
+                                started_at_unix: now_secs(),
+                                boot_attempts: 0,
+                                port_attempts: std::collections::BTreeMap::new(),
+                            });
+                            st.failed_tag = None;
+                            st.failed_at_unix = None;
+                            st.last_error = None;
+                            let _ = save_update_state(&st);
+                            committed_tag = Some(staged.tag.clone());
+                            drop(staged);
+                        }
+                        Err(err) => {
+                            drop(staged);
+                            {
+                                let mut slot = CUTOVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                                slot.result = Some(CutoverResult::Failed(err.clone()));
+                                CUTOVER_CV.notify_all();
+                            }
+                            eprintln!("auto-update: failed to install staged binary: {}", err);
+                            STOP_MODE.store(STOP_NONE, Ordering::Release);
+                            continue;
+                        }
+                    }
+                }
+
+                let _ = sys::set_cloexec(listener_fd, false);
+                let _ = std::io::stdout().flush();
+                let _ = std::io::stderr().flush();
+                let exec_err = sys::execve_with_extra_env(
+                    &exe,
+                    &orig_args,
+                    &[
+                        ("VIBE_PROXY_INHERIT_FD", Some(listener_fd.to_string())),
+                        ("VIBE_PROXY_UPDATED_FROM", Some(VERSION.to_string())),
+                    ],
+                );
+                let _ = sys::set_cloexec(listener_fd, true);
+                if let Some(tag) = committed_tag {
+                    let _ = rollback_binary(&exe);
+                    let mut st = load_update_state();
+                    st.pending_verify = None;
+                    st.failed_tag = Some(tag);
+                    st.failed_at_unix = Some(now_secs());
+                    st.last_error = Some(format!("execve failed: {}", exec_err));
+                    let _ = save_update_state(&st);
+                }
+                {
+                    let mut slot = CUTOVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                    slot.result = Some(CutoverResult::Failed(format!("execve failed: {}", exec_err)));
+                    CUTOVER_CV.notify_all();
+                }
+                eprintln!("reload failed ({}) — continuing with current binary", exec_err);
+                STOP_MODE.store(STOP_NONE, Ordering::Release);
+                continue;
+            }
+
+            if listener_readable {
+                loop {
+                    if STOP_MODE.load(Ordering::Acquire) != STOP_NONE {
+                        break;
+                    }
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let upstream = Arc::clone(&upstream);
+                            let guard = ConnGuard::enter();
+                            let _ = std::thread::Builder::new()
+                                .stack_size(STACK_SIZE)
+                                .spawn(move || {
+                                    let _conn_guard = guard;
+                                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        handle_connection(stream, &upstream)
+                                    }));
+                                });
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = pid_guard;
+        for stream in listener.incoming() {
+            let stream = match stream {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let upstream = Arc::clone(&upstream);
+            let guard = ConnGuard::enter();
+            let _ = std::thread::Builder::new()
+                .stack_size(STACK_SIZE)
+                .spawn(move || {
+                    let _conn_guard = guard;
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        handle_connection(stream, &upstream)
+                    }));
+                });
+        }
+    }
+}
+
+#[cfg(unix)]
+fn wait_for_readable_or_stop(reader: &BufReader<TcpStream>, timeout: Duration) -> bool {
+    use std::os::unix::io::AsRawFd;
+    if !reader.buffer().is_empty() {
+        return true;
+    }
+    let fd = reader.get_ref().as_raw_fd();
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if STOP_MODE.load(Ordering::Acquire) != STOP_NONE {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let slice_ms = (deadline - now).as_millis().min(250) as i32;
+        let mut pfd = [sys::PollFd { fd, events: sys::POLLIN, revents: 0 }];
+        match sys::poll_fds(&mut pfd, slice_ms.max(1)) {
+            Ok(n) if n > 0 => {
+                if (pfd[0].revents & (sys::POLLHUP | sys::POLLERR)) != 0
+                    && (pfd[0].revents & sys::POLLIN) == 0
+                {
+                    return false;
+                }
+                if (pfd[0].revents & sys::POLLIN) != 0 {
+                    return true;
+                }
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn wait_for_readable_or_stop(_reader: &BufReader<TcpStream>, _timeout: Duration) -> bool {
+    STOP_MODE.load(Ordering::Acquire) == STOP_NONE
 }
 
 fn handle_connection(client: TcpStream, upstream: &str) {
@@ -4052,10 +6135,17 @@ fn handle_connection(client: TcpStream, upstream: &str) {
     let mut reader = BufReader::new(client);
 
     loop {
-        let head = match read_head(&mut reader) {
+        if !wait_for_readable_or_stop(&reader, IO_TIMEOUT) {
+            return;
+        }
+        let mut head = match read_head(&mut reader) {
             Ok(Some(h)) => h,
             _ => return,
         };
+        let req_guard = RequestGuard::enter();
+        if STOP_MODE.load(Ordering::Acquire) != STOP_NONE {
+            head.close_after = true;
+        }
 
         if head.expect_continue {
             let _ = writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
@@ -4096,10 +6186,12 @@ fn handle_connection(client: TcpStream, upstream: &str) {
         };
 
         let close_after = head.close_after;
-        if forward_one(&head, &body, upstream, &mut writer).is_err() {
+        let res = forward_one(&head, &body, upstream, &mut writer);
+        drop(req_guard);
+        if res.is_err() {
             return;
         }
-        if close_after {
+        if close_after || STOP_MODE.load(Ordering::Acquire) != STOP_NONE {
             return;
         }
     }
@@ -6705,7 +8797,7 @@ mod tests {
 mod provider_tests {
     use super::*;
 
-    fn tmp_home(tag: &str) -> PathBuf {
+    pub(super) fn tmp_home(tag: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let d = std::env::temp_dir().join(format!("vibe-proxy-test-{}-{}-{}", tag, std::process::id(), nanos));
         std::fs::create_dir_all(&d).unwrap();
@@ -6713,7 +8805,7 @@ mod provider_tests {
     }
 
     /// XDG_CONFIG_HOME 을 홈 아래로 고정한다(opencode·goose 경로가 이것을 본다). 직렬화.
-    fn with_xdg<T>(home: &Path, f: impl FnOnce() -> T) -> T {
+    pub(super) fn with_xdg<T>(home: &Path, f: impl FnOnce() -> T) -> T {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
@@ -7594,5 +9686,1199 @@ mod provider_tests {
         });
         std::fs::remove_dir_all(&home1).ok();
         std::fs::remove_dir_all(&home2).ok();
+    }
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+    use super::provider_tests::{tmp_home, with_xdg};
+
+    struct EnvVarGuard {
+        saved: Vec<(&'static str, Option<String>)>,
+    }
+
+    impl EnvVarGuard {
+        fn set(vars: &[(&'static str, Option<&str>)]) -> Self {
+            let mut saved = Vec::new();
+            for (k, v) in vars {
+                saved.push((*k, std::env::var(k).ok()));
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+            Self { saved }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            for (k, old) in self.saved.drain(..).rev() {
+                match old {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    fn compile_version_stub(dir: &Path, name: &str, ver_output: &str) -> Option<PathBuf> {
+        let src = dir.join(format!("{}.c", name));
+        let bin = dir.join(name);
+        let code = format!(
+            "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <unistd.h>\nint main(int argc, char **argv) {{\n  if (argc > 1 && strcmp(argv[1], \"--version\") == 0) {{ printf(\"{}\\n\"); return 0; }}\n  const char *fd_s = getenv(\"VIBE_PROXY_INHERIT_FD\");\n  if (fd_s) {{ printf(\"inherited=%s\\n\", fd_s); fflush(stdout); }}\n  return 0;\n}}\n",
+            ver_output
+        );
+        std::fs::write(&src, code).ok()?;
+        let out = std::process::Command::new("cc")
+            .args([src.to_str()?, "-o", bin.to_str()?])
+            .output()
+            .ok()?;
+        let _ = std::fs::remove_file(&src);
+        if out.status.success() {
+            Some(bin)
+        } else {
+            None
+        }
+    }
+
+    fn find_compiled_vibe_proxy_bin() -> Option<PathBuf> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        for rel in ["target/debug/vibe-proxy", "target/release/vibe-proxy"] {
+            let p = root.join(rel);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn sha256_matches_nist_vectors_and_sums_parser() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+
+        let digest_a = "A".repeat(64);
+        let digest_b = "b".repeat(64);
+        let sums = format!(
+            "# comment\n{}  ./vibe-proxy-x86_64-linux\n{} *vibe-proxy-aarch64-macos\n",
+            digest_a, digest_b
+        );
+        assert_eq!(
+            parse_sha256sums(&sums, "vibe-proxy-x86_64-linux"),
+            Some("a".repeat(64))
+        );
+        assert_eq!(
+            parse_sha256sums(&sums, "vibe-proxy-aarch64-macos"),
+            Some(digest_b)
+        );
+        assert_eq!(parse_sha256sums(&sums, "vibe-proxy-x86_64-macos"), None);
+        assert_eq!(parse_sha256sums("short  vibe-proxy-x86_64-linux\n", "vibe-proxy-x86_64-linux"), None);
+    }
+
+    #[test]
+    fn semver_parse_and_ordering() {
+        let v010 = SemVer::parse("0.1.0").unwrap();
+        let v019a1 = SemVer::parse("v0.1.9-alpha.1").unwrap();
+        let v019a2 = SemVer::parse("v0.1.9-alpha.2").unwrap();
+        let v019b = SemVer::parse("0.1.9-beta").unwrap();
+        let v019rc1 = SemVer::parse("V0.1.9-rc.1+build42").unwrap();
+        let v019 = SemVer::parse("v0.1.9").unwrap();
+        let v020 = SemVer::parse("0.2.0+meta").unwrap();
+        assert!(v010 < v019a1);
+        assert!(v019a1 < v019a2);
+        assert!(v019a2 < v019b);
+        assert!(v019b < v019rc1);
+        assert!(v019rc1 < v019);
+        assert!(v019 < v020);
+        assert_eq!(SemVer::parse("1.2.3+meta"), SemVer::parse("v1.2.3"));
+        assert!(SemVer::parse("0.1").is_none());
+        assert!(SemVer::parse("abc").is_none());
+        assert!(SemVer::parse("").is_none());
+    }
+
+    #[test]
+    fn parse_duration_secs_handles_units_and_bounds() {
+        assert_eq!(parse_duration_secs("45"), Some(45));
+        assert_eq!(parse_duration_secs("30s"), Some(30));
+        assert_eq!(parse_duration_secs("5m"), Some(300));
+        assert_eq!(parse_duration_secs("6H"), Some(21600));
+        assert_eq!(parse_duration_secs("1d"), Some(86400));
+        assert_eq!(parse_duration_secs(""), None);
+        assert_eq!(parse_duration_secs("m"), None);
+        assert_eq!(parse_duration_secs("10w"), None);
+        assert_eq!(clamp_update_interval(10), MIN_UPDATE_INTERVAL_SECS);
+    }
+
+    #[test]
+    fn update_lock_prevents_concurrent_and_evicts_stale() {
+        let home = tmp_home("uplock");
+        with_xdg(&home, || {
+            let l1 = UpdateLock::acquire().expect("first lock succeeds");
+            assert!(UpdateLock::acquire().is_err(), "concurrent lock must fail");
+            drop(l1);
+            assert!(!update_lock_path().exists());
+
+            // stale lock from dead pid or expired timestamp gets evicted
+            std::fs::create_dir_all(config_dir()).unwrap();
+            std::fs::write(update_lock_path(), "999999\n1\n").unwrap();
+            let l2 = UpdateLock::acquire().expect("stale lock evicted");
+            drop(l2);
+        });
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn update_state_round_trip_and_failed_tag_cooldown() {
+        let home = tmp_home("upstate");
+        with_xdg(&home, || {
+            let now = now_secs();
+            let st = UpdateState {
+                mode: Some(UpdateMode::Notify),
+                interval_secs: Some(1800),
+                etag: Some("\"etag-1\"".into()),
+                last_check_unix: Some(now),
+                latest_tag: Some("v0.2.0".into()),
+                last_error: Some("none".into()),
+                failed_tag: Some("v0.2.1".into()),
+                failed_at_unix: Some(now),
+                pending_verify: Some(PendingVerify {
+                    from_version: "0.1.0".into(),
+                    to_version: "0.2.0".into(),
+                    to_tag: "v0.2.0".into(),
+                    backup_path: "/tmp/vibe-proxy.prev".into(),
+                    started_at_unix: now,
+                    boot_attempts: 1,
+                    port_attempts: std::collections::BTreeMap::from([("8788".into(), 1)]),
+                }),
+            };
+            save_update_state(&st).unwrap();
+            let loaded = load_update_state();
+            assert_eq!(loaded, st);
+            assert!(loaded.is_in_cooldown("v0.2.1", now + 100));
+            assert!(!loaded.is_in_cooldown("v0.2.1", now + UPDATE_FAIL_COOLDOWN_SECS + 1));
+            assert!(!loaded.is_in_cooldown("v0.2.2", now + 100));
+        });
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn update_check_etag_checksum_and_smoke_test() {
+        let Some(asset) = asset_name() else {
+            return;
+        };
+        let home = tmp_home("upmock");
+        let Some(stub_v9) = compile_version_stub(&home, "stub9", "vibe-proxy 9.9.9") else {
+            std::fs::remove_dir_all(&home).ok();
+            return;
+        };
+        let Some(stub_v1) = compile_version_stub(&home, "stub1", "vibe-proxy 0.1.0") else {
+            std::fs::remove_dir_all(&home).ok();
+            return;
+        };
+        let Some(stub_old) = compile_version_stub(&home, "stub0", "vibe-proxy 0.0.1") else {
+            std::fs::remove_dir_all(&home).ok();
+            return;
+        };
+        let v9_bytes = std::fs::read(&stub_v9).unwrap();
+        let old_bytes = std::fs::read(&stub_old).unwrap();
+
+        #[derive(Clone)]
+        enum BinMode {
+            ValidNew,
+            BadSha,
+            BadMagic,
+            OlderVersion,
+        }
+        let mode = Arc::new(Mutex::new(BinMode::ValidNew));
+        let mode_srv = Arc::clone(&mode);
+
+        let srv = TcpListener::bind("127.0.0.1:0").unwrap();
+        let srv_addr = srv.local_addr().unwrap();
+        let base_url = format!("http://127.0.0.1:{}", srv_addr.port());
+        let base_srv = base_url.clone();
+
+        std::thread::spawn(move || {
+            for stream in srv.incoming() {
+                let Ok(mut s) = stream else { break };
+                let mut reader = BufReader::new(s.try_clone().unwrap());
+                let Ok(Some(head)) = read_head(&mut reader) else { continue };
+                let cur_mode = mode_srv.lock().unwrap().clone();
+                if head.path.contains("/releases/latest") {
+                    if header_get(&head.headers, "if-none-match") == Some("\"rel-9\"") {
+                        let _ = s.write_all(b"HTTP/1.1 304 Not Modified\r\netag: \"rel-9\"\r\nconnection: close\r\n\r\n");
+                        continue;
+                    }
+                    let json_body = json!({
+                        "tag_name": "v9.9.9",
+                        "draft": false,
+                        "prerelease": false,
+                        "assets": [
+                            { "name": asset, "browser_download_url": format!("{}/dl/bin", base_srv) },
+                            { "name": "SHA256SUMS", "browser_download_url": format!("{}/dl/SHA256SUMS", base_srv) }
+                        ]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\netag: \"rel-9\"\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        json_body.len(),
+                        json_body
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                } else if head.path == "/dl/bin" {
+                    let bytes = match cur_mode {
+                        BinMode::ValidNew | BinMode::BadSha => v9_bytes.as_slice(),
+                        BinMode::BadMagic => b"<html>502 Bad Gateway</html>",
+                        BinMode::OlderVersion => old_bytes.as_slice(),
+                    };
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        bytes.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.write_all(bytes);
+                } else if head.path == "/dl/SHA256SUMS" {
+                    let sum_line = match cur_mode {
+                        BinMode::ValidNew => format!("{}  {}\n", sha256_hex(&v9_bytes), asset),
+                        BinMode::BadSha => format!("{}  {}\n", "0".repeat(64), asset),
+                        BinMode::BadMagic => format!("{}  {}\n", sha256_hex(b"<html>502 Bad Gateway</html>"), asset),
+                        BinMode::OlderVersion => format!("{}  {}\n", sha256_hex(&old_bytes), asset),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        sum_line.len(),
+                        sum_line
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                } else {
+                    let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                }
+            }
+        });
+
+        with_xdg(&home, || {
+            let _env = EnvVarGuard::set(&[("VIBE_PROXY_UPDATE_API_URL", Some(&base_url))]);
+            // 1. Check + ETag 304
+            let info = match check_latest_release(None).unwrap() {
+                CheckOutcome::Found(i) => i,
+                other => panic!("expected Found, got {:?}", other),
+            };
+            assert_eq!(info.etag.as_deref(), Some("\"rel-9\""));
+            assert!(matches!(check_latest_release(Some("\"rel-9\"")).unwrap(), CheckOutcome::NotModified));
+
+            let exe = home.join("vibe-proxy");
+            std::fs::copy(&stub_v1, &exe).unwrap();
+
+            // 2. Valid SHA-256 + magic + smoke test + atomic commit + rollback
+            let lock = UpdateLock::acquire().unwrap();
+            let staged = stage_release(&info, &exe, false, lock).expect("valid release stages");
+            assert_eq!(staged.version, SemVer::parse("9.9.9").unwrap());
+            let backup = commit_staged_binary(&exe, &staged.staged_path).expect("commit succeeds");
+            assert!(backup.exists());
+            drop(staged);
+            assert_eq!(smoke_test_binary(&exe).unwrap(), SemVer::parse("9.9.9").unwrap());
+
+            let rolled = rollback_binary(&exe).expect("rollback succeeds");
+            assert_eq!(rolled, SemVer::parse("0.1.0").unwrap());
+            assert_eq!(smoke_test_binary(&exe).unwrap(), SemVer::parse("0.1.0").unwrap());
+
+            // 3. SHA-256 mismatch rejected
+            *mode.lock().unwrap() = BinMode::BadSha;
+            let lock = UpdateLock::acquire().unwrap();
+            let err = stage_release(&info, &exe, false, lock).err().unwrap();
+            assert!(err.message().contains("SHA-256 mismatch"), "unexpected err: {:?}", err);
+
+            // 4. Bad executable magic rejected
+            *mode.lock().unwrap() = BinMode::BadMagic;
+            let lock = UpdateLock::acquire().unwrap();
+            let err = stage_release(&info, &exe, false, lock).err().unwrap();
+            assert!(err.message().contains("not a valid executable"), "unexpected err: {:?}", err);
+
+            // 5. Older version rejected (prevents infinite update loop)
+            *mode.lock().unwrap() = BinMode::OlderVersion;
+            let lock = UpdateLock::acquire().unwrap();
+            let err = stage_release(&info, &exe, false, lock).err().unwrap();
+            assert!(err.message().contains("not newer"), "unexpected err: {:?}", err);
+        });
+
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn graceful_drain_and_zero_downtime_exec_handoff() {
+        let Some(real_bin) = find_compiled_vibe_proxy_bin() else {
+            eprintln!("skipping exec handoff test: target/debug/vibe-proxy not built yet");
+            return;
+        };
+        let home = tmp_home("handoff");
+        let bin = home.join("vibe-proxy");
+        std::fs::copy(&real_bin, &bin).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // Mock upstream: /v1/slow sleeps 400ms before replying 200 OK; /v1/models replies immediately
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let up_port = upstream.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in upstream.incoming() {
+                let Ok(mut s) = stream else { break };
+                std::thread::spawn(move || {
+                    let mut r = BufReader::new(s.try_clone().unwrap());
+                    let Ok(Some(head)) = read_head(&mut r) else { return };
+                    if head.path.contains("/slow") {
+                        std::thread::sleep(Duration::from_millis(400));
+                    }
+                    let body = if head.path.contains("/slow") {
+                        "{\"slow\":true}"
+                    } else {
+                        "{\"data\":[]}"
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                });
+            }
+        });
+
+        // Pick a free ephemeral port for the child proxy
+        let probe_sock = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = probe_sock.local_addr().unwrap().port();
+        drop(probe_sock);
+
+        let mut child = std::process::Command::new(&bin)
+            .args(["run", "--host", "127.0.0.1", "--port", &proxy_port.to_string()])
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("VIBE_PROXY_UPSTREAM", format!("http://127.0.0.1:{}", up_port))
+            .env("VIBE_PROXY_AUTO_UPDATE", "off")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn vibe-proxy binary");
+
+        let proxy_addr = format!("127.0.0.1:{}", proxy_port);
+        let mut ready = false;
+        for _ in 0..40 {
+            if TcpStream::connect(&proxy_addr).is_ok() {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(ready, "proxy never started listening on {}", proxy_addr);
+
+        // 1. Send slow request (400ms) in background thread; signal SIGUSR1 mid-flight;
+        //    send queued request during drain -> both must return 200 OK and PID must stay identical!
+        let addr_a = proxy_addr.clone();
+        let h_slow = std::thread::spawn(move || {
+            let mut s = TcpStream::connect(&addr_a).unwrap();
+            s.write_all(b"GET /v1/slow HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).unwrap();
+            out
+        });
+
+        std::thread::sleep(Duration::from_millis(100));
+        let pid = child.id();
+        assert!(sys::send_reload_signal(pid), "SIGUSR1 must succeed");
+
+        // Trigger second request immediately while proxy is draining + execve'ing
+        std::thread::sleep(Duration::from_millis(50));
+        let mut s_next = TcpStream::connect(&proxy_addr).unwrap();
+        s_next.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s_next.write_all(b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+        let mut next_out = String::new();
+        s_next.read_to_string(&mut next_out).unwrap();
+
+        let slow_out = h_slow.join().unwrap();
+        assert!(slow_out.starts_with("HTTP/1.1 200 OK") && slow_out.contains("{\"slow\":true}"), "slow req failed: {:?}", slow_out);
+        assert!(next_out.starts_with("HTTP/1.1 200 OK") && next_out.contains("{\"data\":[]}"), "queued req failed: {:?}", next_out);
+
+        let pid_file = home.join(".config").join("vibe-proxy").join(format!("run.{}.pid", pid));
+        let pid_text = std::fs::read_to_string(&pid_file).unwrap();
+        let pid_lines: Vec<&str> = pid_text.lines().collect();
+        assert_eq!(pid_lines[0].trim().parse::<u32>().unwrap(), pid);
+        assert_eq!(pid_lines[1].trim().parse::<u16>().unwrap(), proxy_port);
+
+        // 2. Test graceful SIGTERM drain with another slow in-flight request
+        let addr_b = proxy_addr.clone();
+        let h_term_slow = std::thread::spawn(move || {
+            let mut s = TcpStream::connect(&addr_b).unwrap();
+            s.write_all(b"GET /v1/slow HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).unwrap();
+            out
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        unsafe {
+            sys::kill(pid as i32, sys::SIGTERM);
+        }
+        let term_out = h_term_slow.join().unwrap();
+        assert!(term_out.starts_with("HTTP/1.1 200 OK") && term_out.contains("{\"slow\":true}"), "sigterm in-flight req failed: {:?}", term_out);
+
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), Some(128 + sys::SIGTERM));
+
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auto_update_loop_exec_handoff_and_boot_rollback() {
+        let (Some(real_bin), Some(asset)) = (find_compiled_vibe_proxy_bin(), asset_name()) else {
+            return;
+        };
+        let home = tmp_home("autoloop");
+        let bin = home.join("vibe-proxy");
+        std::fs::copy(&real_bin, &bin).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // Compile a tiny target binary that reports 9.9.9 and replies "v9" on VIBE_PROXY_INHERIT_FD
+        let src_v9 = home.join("v9.c");
+        let bin_v9 = home.join("v9_bin");
+        let c_code = r#"#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/socket.h>
+int main(int argc, char **argv) {
+  if (argc > 1 && strcmp(argv[1], "--version") == 0) { printf("vibe-proxy 9.9.9\n"); return 0; }
+  const char *fd_s = getenv("VIBE_PROXY_INHERIT_FD");
+  if (!fd_s) { return 0; }
+  int lfd = atoi(fd_s);
+  int fl = fcntl(lfd, F_GETFL, 0);
+  if (fl >= 0) fcntl(lfd, F_SETFL, fl & ~O_NONBLOCK);
+  for (;;) {
+    int c = accept(lfd, NULL, NULL);
+    if (c < 0) break;
+    char req[1024];
+    ssize_t n = read(c, req, sizeof(req));
+    (void)n;
+    const char *resp = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nv9";
+    ssize_t w = write(c, resp, strlen(resp));
+    (void)w;
+    close(c);
+    if (n > 0) break;
+  }
+  return 0;
+}
+"#;
+        std::fs::write(&src_v9, c_code).unwrap();
+        let cc_ok = std::process::Command::new("cc")
+            .args([src_v9.to_str().unwrap(), "-o", bin_v9.to_str().unwrap()])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !cc_ok {
+            std::fs::remove_dir_all(&home).ok();
+            return;
+        }
+        let v9_bytes = std::fs::read(&bin_v9).unwrap();
+        let v9_sha = sha256_hex(&v9_bytes);
+
+        let gh = TcpListener::bind("127.0.0.1:0").unwrap();
+        let gh_url = format!("http://127.0.0.1:{}", gh.local_addr().unwrap().port());
+        let gh_srv = gh_url.clone();
+        std::thread::spawn(move || {
+            for stream in gh.incoming() {
+                let Ok(mut s) = stream else { break };
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let Ok(Some(head)) = read_head(&mut r) else { continue };
+                if head.path.contains("/releases/latest") {
+                    let json_body = json!({
+                        "tag_name": "v9.9.9",
+                        "draft": false,
+                        "prerelease": false,
+                        "assets": [
+                            { "name": asset, "browser_download_url": format!("{}/bin", gh_srv) },
+                            { "name": "SHA256SUMS", "browser_download_url": format!("{}/sums", gh_srv) }
+                        ]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        json_body.len(),
+                        json_body
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                } else if head.path == "/bin" {
+                    let hdr = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", v9_bytes.len());
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.write_all(&v9_bytes);
+                } else if head.path == "/sums" {
+                    let body = format!("{}  {}\n", v9_sha, asset);
+                    let resp = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", body.len(), body);
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let probe_sock = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = probe_sock.local_addr().unwrap().port();
+        drop(probe_sock);
+
+        let mut child = std::process::Command::new(&bin)
+            .args(["run", "--host", "127.0.0.1", "--port", &proxy_port.to_string()])
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("VIBE_PROXY_AUTO_UPDATE", "auto")
+            .env("VIBE_PROXY_UPDATE_API_URL", &gh_url)
+            .env("VIBE_PROXY_UPDATE_INITIAL_DELAY_SECS", "1")
+            .env("VIBE_PROXY_UPDATE_INTERVAL", "5")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn proxy for auto-update test");
+
+        let proxy_addr = format!("127.0.0.1:{}", proxy_port);
+        let backup = backup_path_for(&bin);
+        let mut swapped = false;
+        for _ in 0..80 {
+            if backup.exists() {
+                if let Ok(Ok(v)) = std::fs::read(&bin).map(|_| smoke_test_binary(&bin)) {
+                    if v == SemVer::parse("9.9.9").unwrap() {
+                        swapped = true;
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(swapped, "auto_update_loop did not stage/commit/exec v9.9.9 in time");
+
+        let mut got_v9 = false;
+        for _ in 0..30 {
+            if let Ok(mut s) = TcpStream::connect(&proxy_addr) {
+                s.set_read_timeout(Some(Duration::from_secs(2))).ok();
+                if s.write_all(b"GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\n").is_ok() {
+                    let mut resp = String::new();
+                    if s.read_to_string(&mut resp).is_ok() && resp.ends_with("\r\n\r\nv9") {
+                        got_v9 = true;
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = child.wait();
+        assert!(got_v9, "inherited listener did not serve 'v9' from updated binary");
+
+        // 2. Test boot-failure auto-rollback (boot_attempts >= 2 restores backup_path & execs it)
+        std::fs::copy(&real_bin, &bin).unwrap();
+        let rb_src = home.join("rb.c");
+        let rb_bin = home.join("rb_bin");
+        std::fs::write(
+            &rb_src,
+            "#include <stdio.h>\n#include <string.h>\nint main(int c, char **v){ if(c>1&&!strcmp(v[1],\"--version\")){printf(\"vibe-proxy 0.0.9\\n\");return 0;} printf(\"rolled_back\\n\"); return 0; }\n",
+        ).unwrap();
+        let ok = std::process::Command::new("cc")
+            .args([rb_src.to_str().unwrap(), "-o", rb_bin.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        std::fs::copy(&rb_bin, &backup).unwrap();
+
+        let state_path = home.join(".config").join("vibe-proxy").join("update.json");
+        let state = UpdateState {
+            pending_verify: Some(PendingVerify {
+                from_version: "0.0.9".into(),
+                to_version: VERSION.into(),
+                to_tag: format!("v{}", VERSION),
+                backup_path: backup.display().to_string(),
+                started_at_unix: now_secs(),
+                boot_attempts: 1,
+                port_attempts: std::collections::BTreeMap::new(),
+            }),
+            ..Default::default()
+        };
+        std::fs::write(&state_path, serde_json::to_string_pretty(&state.to_json()).unwrap()).unwrap();
+
+        let out = std::process::Command::new(&bin)
+            .args(["run", "--host", "127.0.0.1", "--port", &proxy_port.to_string()])
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("VIBE_PROXY_AUTO_UPDATE", "off")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "rolled_back");
+        let after_state = UpdateState::from_json(
+            &serde_json::from_str::<Value>(&std::fs::read_to_string(&state_path).unwrap()).unwrap(),
+        );
+        assert_eq!(after_state.failed_tag.as_deref(), Some(format!("v{}", VERSION).as_str()));
+        assert!(after_state.pending_verify.is_none());
+
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn update_fail_closed_missing_checksums_and_not_ready_empty_assets() {
+        let Some(asset) = asset_name() else {
+            return;
+        };
+        let home = tmp_home("failclosed");
+        let Some(stub_v9) = compile_version_stub(&home, "stub9", "vibe-proxy 9.9.9") else {
+            std::fs::remove_dir_all(&home).ok();
+            return;
+        };
+        let Some(stub_v01) = compile_version_stub(&home, "stub01", "vibe-proxy 0.1.0") else {
+            std::fs::remove_dir_all(&home).ok();
+            return;
+        };
+        let v9_bytes = std::fs::read(&stub_v9).unwrap();
+        let v01_bytes = std::fs::read(&stub_v01).unwrap();
+
+        #[derive(Clone)]
+        enum ApiCase {
+            EmptyAssets,
+            NoSumsAsset,
+            Sums404,
+            Bin500,
+            Legacy010NoSums404,
+        }
+        let case = Arc::new(Mutex::new(ApiCase::EmptyAssets));
+        let case_srv = Arc::clone(&case);
+
+        let srv = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://127.0.0.1:{}", srv.local_addr().unwrap().port());
+        let base_srv = base_url.clone();
+
+        std::thread::spawn(move || {
+            for stream in srv.incoming() {
+                let Ok(mut s) = stream else { break };
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let Ok(Some(head)) = read_head(&mut r) else { continue };
+                let c = case_srv.lock().unwrap().clone();
+                if head.path.contains("/releases/latest") {
+                    let body = match c {
+                        ApiCase::EmptyAssets => json!({
+                            "tag_name": "v9.9.9", "draft": false, "prerelease": false, "assets": []
+                        }),
+                        ApiCase::NoSumsAsset => json!({
+                            "tag_name": "v9.9.9", "draft": false, "prerelease": false,
+                            "assets": [{ "name": asset, "browser_download_url": format!("{}/bin9", base_srv) }]
+                        }),
+                        ApiCase::Sums404 | ApiCase::Bin500 => json!({
+                            "tag_name": "v9.9.9", "draft": false, "prerelease": false,
+                            "assets": [
+                                { "name": asset, "browser_download_url": format!("{}/bin9", base_srv) },
+                                { "name": "SHA256SUMS", "browser_download_url": format!("{}/sums404", base_srv) }
+                            ]
+                        }),
+                        ApiCase::Legacy010NoSums404 => json!({
+                            "tag_name": "v0.1.0", "draft": false, "prerelease": false,
+                            "assets": [
+                                { "name": asset, "browser_download_url": format!("{}/bin01", base_srv) },
+                                { "name": "SHA256SUMS", "browser_download_url": format!("{}/sums404", base_srv) }
+                            ]
+                        }),
+                    }
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                } else if head.path == "/bin9" {
+                    if matches!(c, ApiCase::Bin500) {
+                        let _ = s.write_all(b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                    } else {
+                        let hdr = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", v9_bytes.len());
+                        let _ = s.write_all(hdr.as_bytes());
+                        let _ = s.write_all(&v9_bytes);
+                    }
+                } else if head.path == "/bin01" {
+                    let hdr = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", v01_bytes.len());
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.write_all(&v01_bytes);
+                } else {
+                    let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                }
+            }
+        });
+
+        with_xdg(&home, || {
+            let _env = EnvVarGuard::set(&[("VIBE_PROXY_UPDATE_API_URL", Some(&base_url))]);
+            let exe = home.join("vibe-proxy");
+
+            // Empty assets -> NotReady (no 404 download / no 24h cooldown)
+            assert!(matches!(check_latest_release(None).unwrap(), CheckOutcome::NotReady { .. }));
+
+            // Missing SHA256SUMS asset on > 0.1.0 fails closed permanently
+            *case.lock().unwrap() = ApiCase::NoSumsAsset;
+            let info = match check_latest_release(None).unwrap() {
+                CheckOutcome::Found(i) => i,
+                other => panic!("expected Found, got {:?}", other),
+            };
+            let err = stage_release(&info, &exe, false, UpdateLock::acquire().unwrap()).err().unwrap();
+            assert!(matches!(err, StageError::Permanent(_)), "{:?}", err);
+
+            // HTTP 404 for SHA256SUMS on > 0.1.0 fails closed permanently
+            *case.lock().unwrap() = ApiCase::Sums404;
+            let info = match check_latest_release(None).unwrap() {
+                CheckOutcome::Found(i) => i,
+                other => panic!("expected Found, got {:?}", other),
+            };
+            let err = stage_release(&info, &exe, false, UpdateLock::acquire().unwrap()).err().unwrap();
+            assert!(matches!(err, StageError::Permanent(_)), "{:?}", err);
+
+            // HTTP 500 on binary download classifies as Transient (no 24h ban)
+            *case.lock().unwrap() = ApiCase::Bin500;
+            let err = stage_release(&info, &exe, false, UpdateLock::acquire().unwrap()).err().unwrap();
+            assert!(matches!(err, StageError::Transient(_)), "{:?}", err);
+
+            // Legacy <= 0.1.0 with 404 SHA256SUMS tolerates missing sums with --force
+            *case.lock().unwrap() = ApiCase::Legacy010NoSums404;
+            let info01 = match check_latest_release(None).unwrap() {
+                CheckOutcome::Found(i) => i,
+                other => panic!("expected Found, got {:?}", other),
+            };
+            let staged01 = stage_release(&info01, &exe, true, UpdateLock::acquire().unwrap()).unwrap();
+            assert_eq!(staged01.version, SemVer::parse("0.1.0").unwrap());
+        });
+
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn token_not_leaked_to_untrusted_host_and_smoke_env_scrubbed() {
+        let Some(asset) = asset_name() else {
+            return;
+        };
+        let home = tmp_home("tokscrub");
+
+        // Compile binary that refuses to succeed if secret env vars leak into child
+        let src = home.join("envcheck.c");
+        let bin = home.join("envcheck");
+        std::fs::write(
+            &src,
+            "#include <stdio.h>\n#include <stdlib.h>\nint main(void) {\n  if (getenv(\"VIBE_PROXY_GITHUB_TOKEN\") || getenv(\"VIBE_PROXY_API_KEY\")) return 9;\n  printf(\"vibe-proxy 9.9.9\\n\");\n  return 0;\n}\n",
+        )
+        .unwrap();
+        if !std::process::Command::new("cc")
+            .args([src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            std::fs::remove_dir_all(&home).ok();
+            return;
+        }
+        let bin_bytes = std::fs::read(&bin).unwrap();
+        let bin_sha = sha256_hex(&bin_bytes);
+
+        let untrusted = TcpListener::bind("127.0.0.1:0").unwrap();
+        let untrusted_base = format!("http://127.0.0.1:{}", untrusted.local_addr().unwrap().port());
+        let untrusted_auths = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let ua_srv = Arc::clone(&untrusted_auths);
+        let b_clone = bin_bytes.clone();
+        let s_clone = bin_sha.clone();
+        let asset_s = asset.to_string();
+        std::thread::spawn(move || {
+            for stream in untrusted.incoming() {
+                let Ok(mut s) = stream else { break };
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let Ok(Some(head)) = read_head(&mut r) else { continue };
+                ua_srv
+                    .lock()
+                    .unwrap()
+                    .push(header_get(&head.headers, "authorization").map(str::to_string));
+                if head.path == "/asset" {
+                    let hdr = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", b_clone.len());
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.write_all(&b_clone);
+                } else {
+                    let body = format!("{}  {}\n", s_clone, asset_s);
+                    let resp = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", body.len(), body);
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let api_srv = TcpListener::bind("127.0.0.1:0").unwrap();
+        let api_base = format!("http://127.0.0.1:{}", api_srv.local_addr().unwrap().port());
+        let api_auth = Arc::new(Mutex::new(None::<String>));
+        let aa_srv = Arc::clone(&api_auth);
+        let u_dl = untrusted_base.clone();
+        std::thread::spawn(move || {
+            for stream in api_srv.incoming() {
+                let Ok(mut s) = stream else { break };
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let Ok(Some(head)) = read_head(&mut r) else { continue };
+                *aa_srv.lock().unwrap() = header_get(&head.headers, "authorization").map(str::to_string);
+                let body = json!({
+                    "tag_name": "v9.9.9",
+                    "draft": false,
+                    "prerelease": false,
+                    "assets": [
+                        { "name": asset, "browser_download_url": format!("{}/asset", u_dl) },
+                        { "name": "SHA256SUMS", "browser_download_url": format!("{}/sums", u_dl) }
+                    ]
+                })
+                .to_string();
+                let resp = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", body.len(), body);
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        with_xdg(&home, || {
+            let _env = EnvVarGuard::set(&[
+                ("VIBE_PROXY_UPDATE_API_URL", Some(&api_base)),
+                ("VIBE_PROXY_GITHUB_TOKEN", Some("secret-gh-token")),
+                ("VIBE_PROXY_API_KEY", Some("secret-api-key")),
+            ]);
+            assert!(should_send_github_token(&format!("{}/repos/a/b", api_base), &api_base));
+            assert!(!should_send_github_token(&format!("{}/asset", untrusted_base), &api_base));
+
+            let info = match check_latest_release(None).unwrap() {
+                CheckOutcome::Found(i) => i,
+                other => panic!("expected Found, got {:?}", other),
+            };
+            assert_eq!(api_auth.lock().unwrap().as_deref(), Some("Bearer secret-gh-token"));
+
+            let exe = home.join("vibe-proxy");
+            let staged = stage_release(&info, &exe, false, UpdateLock::acquire().unwrap())
+                .expect("smoke test runs with scrubbed env");
+            assert_eq!(staged.version, SemVer::parse("9.9.9").unwrap());
+
+            let captured = untrusted_auths.lock().unwrap();
+            assert_eq!(captured.len(), 2);
+            assert!(captured.iter().all(Option::is_none), "token leaked to untrusted host: {:?}", *captured);
+        });
+
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn update_lock_atomic_and_unparseable_grace() {
+        let home = tmp_home("lockgrace");
+        with_xdg(&home, || {
+            std::fs::create_dir_all(config_dir()).unwrap();
+            // Fresh empty/unparseable lock must NOT be treated as stale within grace period
+            std::fs::write(update_lock_path(), "").unwrap();
+            assert!(!is_lock_stale(&update_lock_path()));
+            assert!(UpdateLock::acquire().is_err());
+
+            // Dead PID lock IS evicted
+            std::fs::write(update_lock_path(), "999999\n1\n").unwrap();
+            assert!(is_lock_stale(&update_lock_path()));
+            let lock = UpdateLock::acquire().expect("stale lock replaced cleanly");
+            drop(lock);
+        });
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn multi_instance_pid_files_and_post_bind_health_window() {
+        let Some(real_bin) = find_compiled_vibe_proxy_bin() else {
+            return;
+        };
+        let home = tmp_home("healthwin");
+
+        with_xdg(&home, || {
+            let p1 = config_dir().join("run.111111.pid");
+            let p2 = config_dir().join("run.222222.pid");
+            let my_pid = std::process::id();
+            write_atomic_file(&p1, format!("{}\n8788\n/tmp/a\n", my_pid).as_bytes(), 0o600).unwrap();
+            write_atomic_file(&p2, format!("999999\n8789\n/tmp/b\n").as_bytes(), 0o600).unwrap();
+            let live = collect_live_run_pids(true);
+            assert_eq!(live.len(), 1);
+            assert_eq!(live[0].0, my_pid);
+            assert_eq!(live[0].1, Some(8788));
+            assert!(!p2.exists(), "dead instance pid file should be cleaned");
+            let _ = std::fs::remove_file(&p1);
+        });
+
+        let bin = home.join("vibe-proxy");
+        let backup = backup_path_for(&bin);
+        std::fs::copy(&real_bin, &bin).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let rb_src = home.join("rb.c");
+        std::fs::write(
+            &rb_src,
+            "#include <stdio.h>\n#include <string.h>\nint main(int c, char **v){ if(c>1&&!strcmp(v[1],\"--version\")){printf(\"vibe-proxy 0.0.9\\n\");return 0;} printf(\"rolled_back\\n\"); return 0; }\n",
+        ).unwrap();
+        if !std::process::Command::new("cc")
+            .args([rb_src.to_str().unwrap(), "-o", backup.to_str().unwrap()])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            std::fs::remove_dir_all(&home).ok();
+            return;
+        }
+
+        let probe_sock = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = probe_sock.local_addr().unwrap().port();
+        drop(probe_sock);
+
+        let state_path = home.join(".config").join("vibe-proxy").join("update.json");
+        std::fs::create_dir_all(state_path.parent().unwrap()).unwrap();
+        let initial_state = UpdateState {
+            pending_verify: Some(PendingVerify {
+                from_version: "0.0.9".into(),
+                to_version: VERSION.into(),
+                to_tag: format!("v{}", VERSION),
+                backup_path: backup.display().to_string(),
+                started_at_unix: now_secs(),
+                boot_attempts: 0,
+                port_attempts: std::collections::BTreeMap::new(),
+            }),
+            ..Default::default()
+        };
+        std::fs::write(&state_path, serde_json::to_string_pretty(&initial_state.to_json()).unwrap()).unwrap();
+
+        // 1. Healthy across 2s post-bind health window -> pending_verify stays at attempts=1 then clears after 2s
+        let mut child = std::process::Command::new(&bin)
+            .args(["run", "--host", "127.0.0.1", "--port", &proxy_port.to_string()])
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("VIBE_PROXY_AUTO_UPDATE", "off")
+            .env("VIBE_PROXY_BOOT_VERIFY_SECS", "2")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let proxy_addr = format!("127.0.0.1:{}", proxy_port);
+        for _ in 0..40 {
+            if TcpStream::connect(&proxy_addr).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let mid_state = UpdateState::from_json(
+            &serde_json::from_str::<Value>(&std::fs::read_to_string(&state_path).unwrap()).unwrap(),
+        );
+        assert_eq!(mid_state.pending_verify.as_ref().map(|p| p.boot_attempts), Some(1));
+
+        std::thread::sleep(Duration::from_millis(2300));
+        let cleared_state = UpdateState::from_json(
+            &serde_json::from_str::<Value>(&std::fs::read_to_string(&state_path).unwrap()).unwrap(),
+        );
+        assert!(cleared_state.pending_verify.is_none(), "pending_verify must clear after health window");
+        unsafe {
+            sys::kill(child.id() as i32, sys::SIGTERM);
+        }
+        let _ = child.wait();
+
+        // 2. Crash/stop before health window clears -> second start sees boot_attempts=2 and auto-rolls back
+        std::fs::write(&state_path, serde_json::to_string_pretty(&initial_state.to_json()).unwrap()).unwrap();
+        let mut child1 = std::process::Command::new(&bin)
+            .args(["run", "--host", "127.0.0.1", "--port", &proxy_port.to_string()])
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("VIBE_PROXY_AUTO_UPDATE", "off")
+            .env("VIBE_PROXY_BOOT_VERIFY_SECS", "5")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        for _ in 0..40 {
+            if TcpStream::connect(&proxy_addr).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        child1.kill().unwrap();
+        let _ = child1.wait();
+
+        let out2 = std::process::Command::new(&bin)
+            .args(["run", "--host", "127.0.0.1", "--port", &proxy_port.to_string()])
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("VIBE_PROXY_AUTO_UPDATE", "off")
+            .env("VIBE_PROXY_BOOT_VERIFY_SECS", "5")
+            .output()
+            .unwrap();
+        assert!(out2.status.success());
+        assert_eq!(String::from_utf8_lossy(&out2.stdout).trim(), "rolled_back");
+
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sigusr1_within_health_window_and_multi_port_boot_do_not_rollback() {
+        let Some(real_bin) = find_compiled_vibe_proxy_bin() else {
+            return;
+        };
+        let home = tmp_home("sigusr1win");
+        let bin = home.join("vibe-proxy");
+        let backup = backup_path_for(&bin);
+        std::fs::copy(&real_bin, &bin).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let rb_src = home.join("rb.c");
+        std::fs::write(
+            &rb_src,
+            "#include <stdio.h>\n#include <string.h>\nint main(int c, char **v){ if(c>1&&!strcmp(v[1],\"--version\")){printf(\"vibe-proxy 0.0.9\\n\");return 0;} printf(\"rolled_back\\n\"); return 0; }\n",
+        )
+        .unwrap();
+        if !std::process::Command::new("cc")
+            .args([rb_src.to_str().unwrap(), "-o", backup.to_str().unwrap()])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            std::fs::remove_dir_all(&home).ok();
+            return;
+        }
+
+        let p_a = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_a = p_a.local_addr().unwrap().port();
+        drop(p_a);
+        let p_b = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_b = p_b.local_addr().unwrap().port();
+        drop(p_b);
+
+        let state_path = home.join(".config").join("vibe-proxy").join("update.json");
+        std::fs::create_dir_all(state_path.parent().unwrap()).unwrap();
+        let initial_state = UpdateState {
+            pending_verify: Some(PendingVerify {
+                from_version: "0.0.9".into(),
+                to_version: VERSION.into(),
+                to_tag: format!("v{}", VERSION),
+                backup_path: backup.display().to_string(),
+                started_at_unix: now_secs(),
+                boot_attempts: 0,
+                port_attempts: std::collections::BTreeMap::new(),
+            }),
+            ..Default::default()
+        };
+        std::fs::write(&state_path, serde_json::to_string_pretty(&initial_state.to_json()).unwrap()).unwrap();
+
+        let mut child_a = std::process::Command::new(&bin)
+            .args(["run", "--host", "127.0.0.1", "--port", &port_a.to_string()])
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("VIBE_PROXY_AUTO_UPDATE", "off")
+            .env("VIBE_PROXY_BOOT_VERIFY_SECS", "30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let addr_a = format!("127.0.0.1:{}", port_a);
+        for _ in 0..40 {
+            if TcpStream::connect(&addr_a).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        // Send SIGUSR1 well inside the 30s health window — must reload cleanly with zero rollback
+        let pid_a = child_a.id();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(sys::send_reload_signal(pid_a));
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(TcpStream::connect(&addr_a).is_ok(), "proxy should still be serving on port_a");
+        assert!(child_a.try_wait().unwrap().is_none(), "healthy proxy must stay alive after SIGUSR1");
+        assert_eq!(smoke_test_binary(&bin).unwrap(), SemVer::parse(VERSION).unwrap());
+
+        let after_usr1 = UpdateState::from_json(
+            &serde_json::from_str::<Value>(&std::fs::read_to_string(&state_path).unwrap()).unwrap(),
+        );
+        assert!(after_usr1.failed_tag.is_none());
+        let pv1 = after_usr1.pending_verify.expect("pending_verify still present inside 30s window");
+        assert_eq!(pv1.port_attempts.get(&port_a.to_string()).copied(), Some(1));
+
+        // Second instance on port_b sharing the same config dir must NOT race to attempt 2 or roll back
+        let mut child_b = std::process::Command::new(&bin)
+            .args(["run", "--host", "127.0.0.1", "--port", &port_b.to_string()])
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("VIBE_PROXY_AUTO_UPDATE", "off")
+            .env("VIBE_PROXY_BOOT_VERIFY_SECS", "30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let addr_b = format!("127.0.0.1:{}", port_b);
+        for _ in 0..40 {
+            if TcpStream::connect(&addr_b).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(child_b.try_wait().unwrap().is_none());
+
+        let after_b = UpdateState::from_json(
+            &serde_json::from_str::<Value>(&std::fs::read_to_string(&state_path).unwrap()).unwrap(),
+        );
+        assert!(after_b.failed_tag.is_none());
+        let pv2 = after_b.pending_verify.unwrap();
+        assert_eq!(pv2.port_attempts.get(&port_a.to_string()).copied(), Some(1));
+        assert_eq!(pv2.port_attempts.get(&port_b.to_string()).copied(), Some(1));
+
+        unsafe {
+            sys::kill(pid_a as i32, sys::SIGTERM);
+            sys::kill(child_b.id() as i32, sys::SIGTERM);
+        }
+        let _ = child_a.wait();
+        let _ = child_b.wait();
+
+        // Graceful SIGTERM inside health window must clear pending_verify so restarting does not roll back
+        let after_term = UpdateState::from_json(
+            &serde_json::from_str::<Value>(&std::fs::read_to_string(&state_path).unwrap()).unwrap(),
+        );
+        assert!(after_term.pending_verify.is_none(), "graceful SIGTERM must clear pending_verify");
+
+        let mut child_restart = std::process::Command::new(&bin)
+            .args(["run", "--host", "127.0.0.1", "--port", &port_a.to_string()])
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("VIBE_PROXY_AUTO_UPDATE", "off")
+            .env("VIBE_PROXY_BOOT_VERIFY_SECS", "30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut restarted_ok = false;
+        for _ in 0..40 {
+            if TcpStream::connect(&addr_a).is_ok() {
+                restarted_ok = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(restarted_ok, "restart after graceful SIGTERM inside health window must serve");
+        assert!(child_restart.try_wait().unwrap().is_none());
+        let after_restart = UpdateState::from_json(
+            &serde_json::from_str::<Value>(&std::fs::read_to_string(&state_path).unwrap()).unwrap(),
+        );
+        assert!(after_restart.failed_tag.is_none());
+        assert_eq!(smoke_test_binary(&bin).unwrap(), SemVer::parse(VERSION).unwrap());
+        unsafe {
+            sys::kill(child_restart.id() as i32, sys::SIGTERM);
+        }
+        let _ = child_restart.wait();
+        std::fs::remove_dir_all(&home).ok();
     }
 }

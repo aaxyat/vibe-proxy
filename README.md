@@ -93,12 +93,12 @@ docker compose up -d                       # listens on 127.0.0.1:8788
 | `vibe-proxy login` | store your Vibe API key (`~/.config/vibe-proxy/key`, mode 600) |
 | `vibe-proxy provider` | **set up your agents** — menu: pick an agent, pick a model, done. `provider list` prints the table, `provider <agent> <model> [level]` sets one directly, `provider refresh` re-probes, `provider restore <agent>` undoes one, `provider effort <model> <level\|off>` sets the model's default reasoning level → [docs/providers.md](docs/providers.md) |
 | `vibe-proxy on` / `off` | start / stop the service. **`off` also puts every agent `provider` configured back on its previous provider**; `on` switches them back to vibe-proxy |
-| `vibe-proxy update` | self-update from the latest GitHub release and restart the service |
-| `vibe-proxy state` | version, service, memory, listener, key, paths, last log lines |
-| `vibe-proxy uninstall` / `purge` | remove the service (keeps key and binary) / remove everything, including the binary |
+| `vibe-proxy update` | self-update from the latest GitHub release (`SHA256SUMS` + smoke-test + `.prev` backup) with zero-downtime `SIGUSR1` reload (or systemd restart); `--check`, `--force`, `rollback`, `auto [on\|off\|notify\|status]`, `interval <dur>` |
+| `vibe-proxy state` | version, service, memory, listener, key, auto-update status, paths, last log lines |
+| `vibe-proxy uninstall` / `purge` | remove the service (keeps key and binary) / remove everything, including the binary and `.prev` backup |
 | `vibe-proxy health` | exit 0 if the proxy accepts connections on `127.0.0.1:$PORT`, else 1 (the container healthcheck) |
 
-`install` and `run` take `--host` (default `127.0.0.1`) and `--port` (default `8788`), e.g. `vibe-proxy install --host 0.0.0.0` for LAN/Tailscale use. Logs: `journalctl --user -u vibe-proxy -f` (Linux).
+`install` and `run` take `--host` (default `127.0.0.1`) and `--port` (default `8788`), e.g. `vibe-proxy install --host 0.0.0.0` for LAN/Tailscale use. Logs: `journalctl --user -u vibe-proxy -f` (Linux). Running proxies also check for releases automatically every 6h (`VIBE_PROXY_AUTO_UPDATE=auto|notify|off`, `VIBE_PROXY_UPDATE_INTERVAL=6h`, `VIBE_PROXY_UPDATE_DRAIN_SECS=30`), verify `SHA256SUMS` + `--version` (and `install.sh` verifies release tarballs too), drain active connections before swapping over an inherited listener fd (`execve`), and auto-roll back to `.prev` if a new release fails twice within 300s (without staying healthy across its 10s boot window — systemd auto-restarts on Linux; on macOS/foreground runs, restarting triggers the rollback or run `vibe-proxy update rollback`).
 
 ## Routes
 
