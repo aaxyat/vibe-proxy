@@ -51,6 +51,10 @@ vibe-proxy login
 | `http://127.0.0.1:8788/claude` | Claude Code — Anthropic Messages API 를 왕복 번역 |
 | `http://127.0.0.1:8788/codex/v1` | Codex CLI — Responses API |
 
+## 라우터 (OmniRoute · 9router)
+
+OpenAI 호환 라우터에는 vibe-proxy 를 **커스텀 OpenAI 호환 provider** 로 등록한다 — prefix `vibe`, base URL `http://127.0.0.1:8788/openai/v1`. 모델은 `vibe/mistral-large-4-0` 처럼 부른다. `reasoning_effort` 는 모델이 실제로 받는 값으로 맞춰지고(`xhigh` → `high`), `prompt_cache_key` 와 `usage.prompt_tokens_details.cached_tokens`(프롬프트 캐시)는 그대로 지나간다. 9router 처럼 effort 를 떼는 라우터에는 `vibe-proxy provider effort mistral-large-4-0 high` 로 기본값을 넣어 둔다 → [routers.md](routers.md) (English)
+
 ## 주의
 
 - **2026-11-30 실측 기준의 비공식 동작**이다. Mistral 이 언제든 바꾸거나 막을 수 있다 — 사용량이 엉뚱한 한도에서 나가면 [구독 페이지](https://admin.mistral.ai/subscription)를 확인하고 이슈를 열어 달라.

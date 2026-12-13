@@ -5,6 +5,7 @@ vibe-proxy provider                            # menu (needs a terminal)
 vibe-proxy provider list                       # what's installed, what's configured, the models
 vibe-proxy provider pi mistral-medium-latest   # no menu, just set it
 vibe-proxy provider refresh                    # re-probe which reasoning levels each model accepts
+vibe-proxy provider effort mistral-large-4-0 high   # default level when a request has none
 ```
 
 The menu lists the agents it found on the machine (directory **or** binary on `PATH`): **Claude Code, Codex CLI, OpenCode, pi, Goose, Hermes Agent, OpenClaw, DeepSeek Harness (DSH)**. ↑/↓ + Enter picks one, the next screen lists the chat models from Mistral (embeddings/audio filtered out, type to filter) next to the reasoning levels each one accepts, Enter writes the config and returns to the list showing `→ model`. Picking a model applies it right away — there is no separate level screen.
@@ -43,6 +44,8 @@ Mistral doesn't publish which `reasoning_effort` values each model accepts, but 
 Right now that gives: `mistral-large-4-0` → `low medium high`, `mistral-medium`/`small`/`magistral` and the `vibe-cli` models → `none high`, `zai-glm-5-3` → `low high max`, `glm-5-2`/`deepseek-v4-1` → the full `none … max`, `codestral`/`ministral` → none.
 
 The model list shows these next to each model, and picking a model applies it right away — no separate level screen. Every level the model accepts is written where the agent can express it: OpenCode `variants` (one per level, pickable inside the agent as `provider/model#level`), pi `thinkingLevelMap`, DSH `reasoningEfforts`, Codex's catalog `supported_reasoning_levels`; Claude Code, which cannot send one, gets the level stored in the cache as the model's default and injected by the `/claude` route. Context window and vision from the same cache go into OpenCode's `limit`/`modalities`, pi's `contextWindow`/`input` and Codex's catalog `context_window`.
+
+The proxy applies the same cache server-side for routers and clients that set effort themselves: on `/v1`, `/openai` and `/claude`, a request's `reasoning_effort` is clamped to the model's set, and `vibe-proxy provider effort <model> <level|off>` stores a per-model default that fills in when a request has none — 9router strips the field for models outside its own capability table, so the default is what restores it. See [routers.md](routers.md#effort-levels).
 
 ## Models accumulate per agent
 

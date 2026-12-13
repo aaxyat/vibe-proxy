@@ -11,7 +11,7 @@
 [![license](https://img.shields.io/badge/license-MIT-black?style=flat-square)](LICENSE)
 [![memory](https://img.shields.io/badge/idle_memory-0.4_MB-2EA043?style=flat-square)](#built-tiny-on-purpose)
 
-[Quickstart](#quickstart) · [Docker](#docker) · [Commands](#commands) · [Routes](#routes) · [Providers](docs/providers.md) · [Caveats](#caveats) · [한국어](docs/README.ko.md)
+[Quickstart](#quickstart) · [Docker](#docker) · [Commands](#commands) · [Routes](#routes) · [Routers](docs/routers.md) · [Providers](docs/providers.md) · [Caveats](#caveats) · [한국어](docs/README.ko.md)
 
 </div>
 
@@ -91,7 +91,7 @@ docker compose up -d                       # listens on 127.0.0.1:8788
 | `vibe-proxy install` | install as a systemd **user** service and start it (boot-persistent, Linux only). Safe to re-run |
 | `vibe-proxy run` | run in the foreground (the default action; what systemd runs) |
 | `vibe-proxy login` | store your Vibe API key (`~/.config/vibe-proxy/key`, mode 600) |
-| `vibe-proxy provider` | **set up your agents** — menu: pick an agent, pick a model, done. `provider list` prints the table, `provider <agent> <model> [level]` sets one directly, `provider refresh` re-probes, `provider restore <agent>` undoes one → [docs/providers.md](docs/providers.md) |
+| `vibe-proxy provider` | **set up your agents** — menu: pick an agent, pick a model, done. `provider list` prints the table, `provider <agent> <model> [level]` sets one directly, `provider refresh` re-probes, `provider restore <agent>` undoes one, `provider effort <model> <level\|off>` sets the model's default reasoning level → [docs/providers.md](docs/providers.md) |
 | `vibe-proxy on` / `off` | start / stop the service. **`off` also puts every agent `provider` configured back on its previous provider**; `on` switches them back to vibe-proxy |
 | `vibe-proxy update` | self-update from the latest GitHub release and restart the service |
 | `vibe-proxy state` | version, service, memory, listener, key, paths, last log lines |
@@ -110,6 +110,10 @@ docker compose up -d                       # listens on 127.0.0.1:8788
 | `…/codex/v1` | Codex CLI | passes through to Mistral's native Responses API, drops the built-in tools Mistral rejects, fits `reasoning.effort` to what the model accepts |
 
 On every route: your stored key is attached only when the request has no `Authorization` header, responses stream unbuffered (SSE works), malformed bodies pass through untouched, and everything that isn't a chat completion is forwarded byte-for-byte. Translation tables and the exact upstream request shape: [docs/routes.md](docs/routes.md).
+
+## Routers
+
+Running **OmniRoute**, **9router** or another OpenAI-compatible gateway? Add vibe-proxy as a custom provider node — prefix `vibe`, base URL `http://127.0.0.1:8788/openai/v1` — and models become `vibe/mistral-large-4-0`. `reasoning_effort` is clamped to what each model really accepts (`xhigh` → `high`, `none` → the lowest supported level) instead of failing with `400`, and cache data passes through both ways: `prompt_cache_key` to Mistral, `usage.prompt_tokens_details.cached_tokens` back to the router. Setup for both routers, and the reverse wiring with `VIBE_PROXY_UPSTREAM`: [docs/routers.md](docs/routers.md).
 
 ## Does it work?
 

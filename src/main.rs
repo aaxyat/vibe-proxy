@@ -182,6 +182,9 @@ fn print_usage() {
   vibe-proxy provider   pick an installed agent (Claude Code, Codex, OpenCode, pi, …)
                         and a Mistral model; writes the agent's config for you
                         provider restore [agent]  put it back on its old provider
+                        provider effort <model> <level|off>
+                                                  default reasoning_effort for the model
+                                                  (clamping for routers: /v1, /openai)
   vibe-proxy health     exit 0 if the proxy accepts connections (container healthcheck)
   vibe-proxy uninstall  remove the service (keeps your key)
   vibe-proxy purge      remove everything: service, key, config, binary
@@ -389,6 +392,9 @@ fn cmd_purge() {
 
 /// 켜기: 서비스 시작 + 꺼 둔(off·restore) 에이전트를 다시 vibe-proxy 로.
 fn cmd_on() {
+    #[cfg(target_os = "macos")]
+    println!("note: systemd services are Linux-only — run `vibe-proxy run` in a terminal to start the proxy");
+    #[cfg(not(target_os = "macos"))]
     match systemctl(&["--user", "start", SERVICE_NAME]) {
         Some(o) if o.status.success() => println!("✓ vibe-proxy on"),
         Some(o) => eprintln!("failed: {}", String::from_utf8_lossy(&o.stderr).trim()),
@@ -405,6 +411,9 @@ fn cmd_on() {
 /// 끄기: 서비스 정지 + vibe-proxy 가 설정한 에이전트를 원래 provider 로 되돌린다.
 /// (`vibe-proxy on` 이 다시 적용한다)
 fn cmd_off() {
+    #[cfg(target_os = "macos")]
+    println!("note: systemd services are Linux-only — stop `vibe-proxy run` if running in a terminal");
+    #[cfg(not(target_os = "macos"))]
     match systemctl(&["--user", "stop", SERVICE_NAME]) {
         Some(o) if o.status.success() => println!("✓ vibe-proxy off"),
         Some(o) => eprintln!("failed: {}", String::from_utf8_lossy(&o.stderr).trim()),
@@ -472,7 +481,9 @@ fn cmd_state() {
         .as_deref()
         .and_then(|t| unit_env(t, "PORT"))
         .unwrap_or_else(|| "8788".into());
-    let listening = TcpStream::connect(("127.0.0.1", port.parse::<u16>().unwrap_or(8788)))
+    let port_num = port.parse::<u16>().unwrap_or(8788);
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port_num));
+    let listening = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
         .map(|_| true)
         .unwrap_or(false);
     println!(
@@ -565,36 +576,59 @@ fn http_get_auth(url: &str, bearer: Option<&str>) -> std::io::Result<(u16, Vec<u
     http_request("GET", url, None, bearer)
 }
 
-/// 최소한의 HTTP 요청(GET·POST JSON, 리다이렉트 추적). body 가 있으면 POST.
+/// 최소한의 HTTP 요청(GET·POST 등, 리다이렉트 추적). body 가 있으면 본문 전송.
 fn http_request(method: &str, url: &str, body: Option<&[u8]>, bearer: Option<&str>) -> std::io::Result<(u16, Vec<u8>)> {
+    http_request_headers(method, url, body, bearer, &[])
+}
+
+fn http_request_headers(
+    method: &str,
+    url: &str,
+    body: Option<&[u8]>,
+    bearer: Option<&str>,
+    extra_headers: &[(&str, &str)],
+) -> std::io::Result<(u16, Vec<u8>)> {
     let mut current = url.to_string();
+    let mut cur_method = method.to_string();
+    let mut cur_body = body;
+    let mut cur_bearer = bearer;
     for _ in 0..6 {
         let (origin, host, path) = split_url(&current)?;
         let mut stream: Box<dyn ReadWrite> = connect_upstream(&origin)?;
-        let auth = match bearer {
+        let auth = match cur_bearer {
             Some(k) => format!("Authorization: Bearer {}\r\n", k),
             None => String::new(),
         };
-        let (method, extra) = match body {
-            Some(b) => (method, format!("Content-Type: application/json\r\nContent-Length: {}\r\n", b.len())),
-            None => ("GET", String::new()),
+        let extra = match cur_body {
+            Some(b) => format!("Content-Type: application/json\r\nContent-Length: {}\r\n", b.len()),
+            None => String::new(),
         };
+        let mut custom = String::new();
+        for (k, v) in extra_headers {
+            custom.push_str(&format!("{}: {}\r\n", k, v));
+        }
         let req = format!(
-            "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: vibe-proxy/{}\r\nAccept: application/octet-stream, application/vnd.github+json, application/json\r\n{}{}Connection: close\r\n\r\n",
-            method, path, host, VERSION, auth, extra
+            "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: vibe-proxy/{}\r\nAccept: application/octet-stream, application/vnd.github+json, application/json\r\n{}{}{}Connection: close\r\n\r\n",
+            cur_method, path, host, VERSION, auth, extra, custom
         );
         stream.write_all(req.as_bytes())?;
-        if let Some(b) = body {
+        if let Some(b) = cur_body {
             stream.write_all(b)?;
         }
         stream.flush()?;
         let mut ureader = BufReader::with_capacity(16384, stream);
         let status_line = read_line_capped(&mut ureader, HEAD_CAP)?;
+        if status_line.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "empty response",
+            ));
+        }
         let status: u16 = status_line
             .split_whitespace()
             .nth(1)
             .and_then(|s| s.parse().ok())
-            .unwrap_or(502);
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "malformed status line"))?;
         let mut uheaders: Vec<(String, String)> = Vec::new();
         loop {
             let hl = read_line_capped(&mut ureader, HEAD_CAP)?;
@@ -613,16 +647,109 @@ fn http_request(method: &str, url: &str, body: Option<&[u8]>, bearer: Option<&st
         let uchunked = header_get(&uheaders, "transfer-encoding")
             .map(|v| v.to_ascii_lowercase().contains("chunked"))
             .unwrap_or(false);
-        let body = read_body_full(&mut ureader, ucl, uchunked)?;
+        let resp_body = read_body_full(&mut ureader, ucl, uchunked)?;
         if (300..400).contains(&status) {
             if let Some((_, loc)) = uheaders.iter().find(|(k, _)| k == "location") {
-                current = resolve_location(&current, loc);
+                let next = resolve_location(&current, loc);
+                if let Ok((next_origin, _, _)) = split_url(&next) {
+                    if next_origin != origin {
+                        cur_bearer = None;
+                    }
+                }
+                if matches!(status, 301 | 302 | 303) && cur_method.eq_ignore_ascii_case("POST") {
+                    cur_method = "GET".to_string();
+                    cur_body = None;
+                }
+                current = next;
                 continue;
             }
         }
-        return Ok((status, body));
+        return Ok((status, resp_body));
     }
     Err(std::io::Error::new(std::io::ErrorKind::Other, "too many redirects"))
+}
+
+/// 청크 인코딩된 본문을 16KB 단위로 읽어 `on_slice` 에 넘긴다.
+fn stream_chunked<R: BufRead, F>(
+    reader: &mut R,
+    cap: Option<u64>,
+    strict_eof: bool,
+    mut on_slice: F,
+) -> std::io::Result<u64>
+where
+    F: FnMut(&[u8]) -> std::io::Result<()>,
+{
+    let mut total: u64 = 0;
+    let mut buf = [0u8; 16384];
+    loop {
+        let szline = read_line_capped(reader, 1024)?;
+        if szline.is_empty() {
+            if strict_eof {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated chunked body",
+                ));
+            }
+            break;
+        }
+        let sz_str = szline
+            .trim_end_matches(['\r', '\n'])
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if sz_str.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid chunk size",
+            ));
+        }
+        let sz = usize::from_str_radix(sz_str, 16).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid chunk size")
+        })?;
+        if sz == 0 {
+            loop {
+                let tl = read_line_capped(reader, 1024)?;
+                if tl.is_empty() || tl.trim_end_matches(['\r', '\n']).is_empty() {
+                    break;
+                }
+            }
+            break;
+        }
+        if let Some(c) = cap {
+            if total.saturating_add(sz as u64) > c {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "too large",
+                ));
+            }
+        }
+        let mut left = sz;
+        while left > 0 {
+            let want = buf.len().min(left);
+            reader.read_exact(&mut buf[..want])?;
+            on_slice(&buf[..want])?;
+            left -= want;
+        }
+        total += sz as u64;
+        let crlf = read_line_capped(reader, 16)?;
+        if !crlf.trim_end_matches(['\r', '\n']).is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "malformed chunk terminator",
+            ));
+        }
+    }
+    Ok(total)
+}
+
+fn read_chunked_body(reader: &mut impl BufRead, cap: u64) -> std::io::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    stream_chunked(reader, Some(cap), true, |slice| {
+        body.extend_from_slice(slice);
+        Ok(())
+    })?;
+    Ok(body)
 }
 
 fn read_body_full(
@@ -640,29 +767,10 @@ fn read_body_full(
         body.resize(cl as usize, 0);
         ureader.read_exact(&mut body)?;
     } else if uchunked {
-        loop {
-            let szline = read_line_capped(ureader, 1024)?;
-            let sz = usize::from_str_radix(
-                szline
-                    .trim_end_matches(['\r', '\n'])
-                    .split(';')
-                    .next()
-                    .unwrap_or("")
-                    .trim(),
-                16,
-            )
-            .unwrap_or(0);
-            if sz == 0 {
-                break;
-            }
-            if body.len() as u64 + sz as u64 > GET_CAP {
-                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "too large"));
-            }
-            let start = body.len();
-            body.resize(start + sz, 0);
-            ureader.read_exact(&mut body[start..])?;
-            let _ = read_line_capped(ureader, 16)?;
-        }
+        stream_chunked(ureader, Some(GET_CAP), false, |slice| {
+            body.extend_from_slice(slice);
+            Ok(())
+        })?;
     } else {
         loop {
             let n = ureader.read(&mut buf)?;
@@ -788,7 +896,7 @@ fn cmd_update(_args: &[String]) {
 fn cmd_login(args: &[String]) {
     let key = if let Some(k) = flag_value(args, "--key") {
         k
-    } else if let Ok(k) = std::env::var("VIBE_PROXY_API_KEY") {
+    } else if let Some(k) = std::env::var("VIBE_PROXY_API_KEY").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
         k
     } else {
         println!("Paste your Mistral Vibe API key (input hidden, Enter to save):");
@@ -807,20 +915,10 @@ fn cmd_login(args: &[String]) {
         eprintln!("empty key — nothing saved");
         std::process::exit(1);
     }
-    let dir = config_dir();
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        eprintln!("failed to create {}: {}", dir.display(), e);
-        std::process::exit(1);
-    }
     let path = key_file_path();
-    if let Err(e) = std::fs::write(&path, format!("{}\n", key.trim())) {
+    if let Err(e) = write_private(&path, format!("{}\n", key.trim()).as_bytes()) {
         eprintln!("failed to write {}: {}", path.display(), e);
         std::process::exit(1);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
     }
     println!("✓ key saved to {} (mode 600)", path.display());
     println!("  requests without an Authorization header now use this key.");
@@ -1722,7 +1820,7 @@ fn dsh_existing_models(text: &str) -> Vec<String> {
     let bend = (vstart + 1..lines.len())
         .find(|&i| !lines[i].trim().is_empty() && yaml_indent(lines[i]) <= 6)
         .unwrap_or(lines.len());
-    let Some(mstart) = (vstart..bend).position(|i| lines[i] == "        models:") else {
+    let Some(mstart) = (vstart..bend).find(|&i| lines[i] == "        models:") else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -2106,11 +2204,22 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, bytes)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(bytes)?;
+        f.flush()?;
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, bytes)?;
     }
     Ok(())
 }
@@ -2229,19 +2338,21 @@ fn dsh_default_model(lines: &[String]) -> Option<Map<String, Value>> {
 /// agent-default-model 의 provider/model/reasoningEffort 를 주어진 값으로(None 이면 그 줄 제거).
 fn dsh_set_default(text: &str, provider: Option<&str>, model: Option<&str>, effort: Option<&str>) -> Option<String> {
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-    let (s, e) = entry_span(&lines, "agent-default-model")?;
+    let (s, mut e) = entry_span(&lines, "agent-default-model")?;
     for (k, v) in [("provider", provider), ("model", model), ("reasoningEffort", effort)] {
         match (s..e).find(|i| lines[*i].starts_with(&format!("    {}:", k))) {
             Some(i) => match v {
                 Some(v) => lines[i] = format!("    {}: {}", k, v),
                 None => {
                     lines.remove(i);
+                    e -= 1;
                 }
             },
             None => {
                 if let Some(v) = v {
-                    let cfg = (s..e).position(|i| lines[i] == "  config:")?;
-                    lines.insert(s + cfg + 1, format!("    {}: {}", k, v));
+                    let cfg = (s..e).find(|&i| lines[i] == "  config:")?;
+                    lines.insert(cfg + 1, format!("    {}: {}", k, v));
+                    e += 1;
                 }
             }
         }
@@ -2677,60 +2788,98 @@ fn now_secs() -> u64 {
 
 /// 400 메시지에서 지원 effort 집합을 꺼낸다. 두 가지 형식이 있다:
 /// `[<ReasoningEffort.high: 'high'>, …]`, `(…'none'…)`, `['low', 'high', 'max']`.
-/// 요청값 'xhigh' 는 메시지에 같이 들어 있어 제외한다(xhigh 를 지원하는 모델은 200 이므로).
-fn parse_efforts(text: &str) -> Vec<String> {
+/// `requested` 는 이번 프로브가 보낸 값 — 400 메시지에 그 값도 같이 나오므로 뺀다
+/// (xhigh 를 물었을 때만 xhigh 를 빼고, max 를 물었을 때는 xhigh 도 지원 값이다).
+fn parse_efforts(text: &str, requested: &str) -> Vec<String> {
     EFFORT_ORDER
         .iter()
-        .filter(|l| **l != "xhigh" && text.contains(&format!("'{}'", l)))
+        .filter(|l| **l != requested && text.contains(&format!("'{}'", l)))
         .map(|l| l.to_string())
         .collect()
 }
 
-/// 모델 하나를 프로브: 지원하지 않을 가능성이 높은 xhigh 를 보내면 검증 단계(400)에서
-/// 지원 집합을 알려준다 — 추론 전이라 토큰이 들지 않는다. 200 이면 xhigh 지원 → 전부 지원으로 본다.
-/// reasoning 이 없는 모델은 "not enabled" 메시지 → 빈 벡터.
-fn probe_reasoning(base: &str, key: Option<&str>, model: &str) -> Vec<String> {
-    let body = format!(
-        "{{\"model\":\"{}\",\"reasoning_effort\":\"xhigh\",\"max_tokens\":1,\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}]}}",
-        model
-    );
-    let path = "/v1/chat/completions";
-    let (status, resp) = match http_request("POST", &format!("{}{}", base.trim_end_matches('/'), path), Some(body.as_bytes()), None) {
-        Ok(r) => r,
-        Err(_) => match key {
-            Some(k) => {
-                let upstream = std::env::var("VIBE_PROXY_UPSTREAM").unwrap_or_else(|_| "https://api.mistral.ai".into());
-                match http_request("POST", &format!("{}{}", upstream.trim_end_matches('/'), path), Some(body.as_bytes()), Some(k)) {
-                    Ok(r) => r,
-                    Err(_) => return Vec::new(),
-                }
-            }
-            None => return Vec::new(),
-        },
-    };
-    if status != 200 {
-        return parse_efforts(&String::from_utf8_lossy(&resp));
+/// 첫 번째 프로브(xhigh) 응답 해석: 400/422 이면 지원 집합을 파싱하고,
+/// reasoning/effort 관련 거절이면 빈 벡터("추론 없음")로 인정한다. 그 외 상태는 실패(None).
+fn classify_first_probe(status: u16, text: &str) -> Option<Vec<String>> {
+    if !matches!(status, 400 | 422) {
+        return None;
     }
-    // xhigh 를 받는 모델: 최상단 max 까지 받으면 전부 지원으로 보고, 아니면 그 400 에서 집합을 읽는다
-    let body = body.replace("\"xhigh\"", "\"max\"");
-    match http_request("POST", &format!("{}{}", base.trim_end_matches('/'), path), Some(body.as_bytes()), None) {
-        Ok((200, _)) => EFFORT_ORDER.iter().map(|s| s.to_string()).collect(),
-        Ok((_, resp)) => parse_efforts(&String::from_utf8_lossy(&resp)),
-        Err(_) => vec!["xhigh".to_string()],
+    let parsed = parse_efforts(text, "xhigh");
+    if !parsed.is_empty() {
+        return Some(parsed);
+    }
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("reasoning") || lower.contains("effort") {
+        Some(Vec::new())
+    } else {
+        None
     }
 }
 
+/// 두 번째 프로브(max) 응답 해석: xhigh 가 이미 200 이었으므로 400/422 파싱이 비어도 ["xhigh"] 유지.
+fn classify_second_probe(status: u16, text: &str) -> Option<Vec<String>> {
+    if status == 200 {
+        return Some(EFFORT_ORDER.iter().map(|s| s.to_string()).collect());
+    }
+    if !matches!(status, 400 | 422) {
+        return None;
+    }
+    let parsed = parse_efforts(text, "max");
+    if parsed.is_empty() {
+        Some(vec!["xhigh".to_string()])
+    } else {
+        Some(parsed)
+    }
+}
+
+/// 모델 하나를 프로브: 지원하지 않을 가능성이 높은 xhigh 를 보내면 검증 단계(400)에서
+/// 지원 집합을 알려준다 — 추론 전이라 토큰이 들지 않는다. 200 이면 xhigh 지원.
+/// 추론이 없는 모델은 "not enabled" 메시지 → 빈 벡터. 통신·인증·서버 오류는 None —
+/// "추론 없음"과 구분해야 프로브 실패가 effort 제거로 이어지지 않는다.
+fn probe_reasoning(base: &str, key: Option<&str>, model: &str) -> Option<Vec<String>> {
+    let path = "/v1/chat/completions";
+    let send_probe = |effort: &str| -> Option<(u16, Vec<u8>)> {
+        let body = serde_json::to_vec(&json!({
+            "model": model,
+            "reasoning_effort": effort,
+            "max_tokens": 1,
+            "messages": [{"role": "user", "content": "hi"}],
+        }))
+        .ok()?;
+        let local_url = format!("{}{}", base.trim_end_matches('/'), path);
+        match http_request_headers("POST", &local_url, Some(&body), None, &[("X-Vibe-Proxy-Probe", "1")]) {
+            Ok(r) => Some(r),
+            Err(_) => {
+                let k = key?;
+                let upstream = std::env::var("VIBE_PROXY_UPSTREAM").unwrap_or_else(|_| "https://api.mistral.ai".into());
+                let up_url = format!("{}{}", upstream.trim_end_matches('/'), path);
+                http_request_headers("POST", &up_url, Some(&body), Some(k), &[]).ok()
+            }
+        }
+    };
+    let (status, resp) = send_probe("xhigh")?;
+    if status != 200 {
+        return classify_first_probe(status, &String::from_utf8_lossy(&resp));
+    }
+    // xhigh 를 받는 모델: 최상단 max 까지 받으면 전부 지원으로 보고, 아니면 그 400 에서 집합을 읽는다
+    let (status2, resp2) = send_probe("max")?;
+    classify_second_probe(status2, &String::from_utf8_lossy(&resp2))
+}
+
 /// 아직 프로브하지 않은(또는 오래된) 모델을 8개씩 병렬로 프로브한다.
+/// 통신이 실패한 모델은 probed=false 로 남겨 다음 refresh 에서 다시 시도한다.
 fn probe_models(base: &str, key: Option<&str>, models: &mut [ModelInfo]) {
     for chunk in models.chunks_mut(8) {
         let ids: Vec<String> = chunk.iter().map(|m| m.id.clone()).collect();
-        let results: Vec<Vec<String>> = std::thread::scope(|scope| {
+        let results: Vec<Option<Vec<String>>> = std::thread::scope(|scope| {
             let handles: Vec<_> = ids.iter().map(|id| scope.spawn(|| probe_reasoning(base, key, id))).collect();
-            handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+            handles.into_iter().map(|h| h.join().ok().flatten()).collect()
         });
         for (m, r) in chunk.iter_mut().zip(results) {
-            m.reasoning = r;
-            m.probed = true;
+            if let Some(levels) = r {
+                m.reasoning = levels;
+                m.probed = true;
+            }
         }
     }
 }
@@ -2781,16 +2930,20 @@ fn ensure_model_cache(base: &str, key: Option<&str>, refresh: bool, on_probe: &m
     let by_id: std::collections::BTreeMap<String, ModelInfo> = fresh.into_iter().map(|m| (m.id.clone(), m)).collect();
     for m in models.iter_mut() {
         if let Some(f) = by_id.get(&m.id) {
-            m.reasoning = f.reasoning.clone();
-            m.probed = true;
+            if f.probed {
+                m.reasoning = f.reasoning.clone();
+                m.probed = true;
+            } else if let Some(c) = cache.as_ref().and_then(|c| c.1.get(&m.id)) {
+                // 프로브가 통신 실패로 끝났다 — 이전에 알던 집합을 유지한다(빈 집합으로 덮지 않는다)
+                m.reasoning = c.reasoning.clone();
+                m.probed = c.probed;
+            }
         }
-        // 다시 프로브한 모델이라도 사용자가 고른 기본 effort 는 남긴다
+        // 다시 프로브한 모델이라도 사용자가 고른 기본 effort 는 남긴다(요청 시점에 클램프)
         if m.effort.is_none() {
             let previous = cache.as_ref().and_then(|c| c.1.get(&m.id)).and_then(|c| c.effort.clone());
             if let Some(e) = previous {
-                if m.reasoning.iter().any(|l| *l == e) {
-                    m.effort = Some(e);
-                }
+                m.effort = Some(e);
             }
         }
     }
@@ -2807,21 +2960,30 @@ fn set_model_effort(model: &str, level: Option<&str>) {
     let _ = save_model_cache(fetched_at, &map);
 }
 
-/// 프록시 라우트용 조회 — 파일 수정 시간으로 메모이제이션.
-fn cached_model(id: &str) -> Option<ModelInfo> {
-    static CACHE: std::sync::Mutex<Option<(u64, std::collections::BTreeMap<String, ModelInfo>)>> = std::sync::Mutex::new(None);
+fn with_model_cache_map<T>(f: impl FnOnce(&std::collections::BTreeMap<String, ModelInfo>) -> T) -> T {
+    type CacheKey = (PathBuf, Option<(u128, u64)>);
+    static CACHE: std::sync::Mutex<Option<(CacheKey, std::collections::BTreeMap<String, ModelInfo>)>> = std::sync::Mutex::new(None);
     let path = model_cache_path();
-    let mtime = std::fs::metadata(&path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let stamp = std::fs::metadata(&path).ok().and_then(|m| {
+        let nanos = m
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_nanos();
+        Some((nanos, m.len()))
+    });
+    let key = (path, stamp);
     let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if g.as_ref().map(|c| c.0) != Some(mtime) {
-        *g = Some((mtime, load_model_cache().map(|c| c.1).unwrap_or_default()));
+    if g.as_ref().map(|c| &c.0) != Some(&key) {
+        *g = Some((key, load_model_cache().map(|c| c.1).unwrap_or_default()));
     }
-    g.as_ref()?.1.get(id).cloned()
+    f(&g.as_ref().unwrap().1)
+}
+
+/// 프록시 라우트용 조회 — 경로·나노초 mtime·크기로 메모이제이션.
+fn cached_model(id: &str) -> Option<ModelInfo> {
+    with_model_cache_map(|m| m.get(id).cloned())
 }
 
 /// 요청한 effort 가 이 모델의 지원 집합에 없으면 가장 가까운 값으로(높은 쪽 우선), 집합을
@@ -2840,24 +3002,108 @@ fn match_effort(requested: &str, levels: &[String]) -> Option<String> {
     lower.iter().max_by_key(|l| rank(l)).map(|l| l.to_string()).or_else(|| levels.iter().min_by_key(|l| rank(l)).map(|l| l.to_string()))
 }
 
-/// 모델의 기본 effort 가 캐시에 있고 그 모델이 지원하면 요청 본문에 reasoning_effort 를 넣는다.
-fn with_default_effort(mut body: Vec<u8>, info: Option<&ModelInfo>) -> Vec<u8> {
-    let Some(info) = info else { return body };
-    let Some(level) = info.effort.as_deref() else { return body };
-    if !info.reasoning.iter().any(|l| l == level) {
-        return body;
+/// 라우터(OmniRoute·9router 등)가 모델 id 앞에 붙이는 `<prefix>/` 를 방어적으로 벗긴다.
+/// 접미사가 실제 모델로 확인될 때만 — Mistral 모델 id 에는 '/' 가 없다.
+fn bare_model<'a>(model: &'a str, known: impl Fn(&str) -> bool) -> &'a str {
+    match model.rsplit_once('/') {
+        Some((_, rest)) if !rest.is_empty() && known(rest) => rest,
+        _ => model,
     }
-    if let Ok(mut v) = serde_json::from_slice::<Value>(&body) {
-        if let Some(obj) = v.as_object_mut() {
-            if !obj.contains_key("reasoning_effort") {
+}
+
+/// 캐시에서 본문 모델을 찾는다. 전체 id 를 먼저 찾고, 없을 때만 `prefix/model` 의 접미사로 찾는다.
+fn resolve_cached(model: &str) -> Option<(String, ModelInfo)> {
+    with_model_cache_map(|map| {
+        if let Some(info) = map.get(model) {
+            return Some((model.to_string(), info.clone()));
+        }
+        let bare = bare_model(model, |m| map.contains_key(m));
+        map.get(bare).map(|info| (bare.to_string(), info.clone()))
+    })
+}
+
+/// Anthropic thinking 의 budget_tokens → Mistral reasoning_effort 대략값.
+/// Mistral 의 지원 집합은 모델마다 달라서, 이 값은 `apply_effort` 가 다시 맞춘다.
+/// Claude Code 의 기본 31999 는 high, 최대(63999)는 max 로 간다.
+fn effort_from_budget(budget: u64) -> &'static str {
+    if budget == 0 {
+        "medium"
+    } else if budget <= 4096 {
+        "low"
+    } else if budget <= 16384 {
+        "medium"
+    } else if budget <= 32768 {
+        "high"
+    } else {
+        "max"
+    }
+}
+
+/// 요청 본문의 reasoning_effort 를 모델이 실제로 지원하는 값으로 맞춘다.
+/// - 라우터가 보낸 값이 있으면 유지하되, 지원하지 않으면 가장 가까운 아래 값으로
+/// - 없으면(`skip_default_effort` 가 아니면) `vibe-proxy provider` 로 고른 모델 기본값을 넣는다
+/// - 모델의 지원 집합을 아직 모르면(프로브 전) 손대지 않는다
+fn apply_effort_opts(obj: &mut Map<String, Value>, info: Option<&ModelInfo>, skip_default_effort: bool) {
+    let Some(info) = info else { return };
+    let requested = obj
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if info.probed && info.reasoning.is_empty() {
+        // 프로브 결과 추론이 없는 모델 — 라우터가 습관적으로 붙인 effort 는 400 이 된다
+        obj.remove("reasoning_effort");
+        return;
+    }
+    if info.reasoning.is_empty() {
+        return;
+    }
+    match requested {
+        Some(r) => match match_effort(&r, &info.reasoning) {
+            Some(level) => {
                 obj.insert("reasoning_effort".into(), json!(level));
             }
-            if let Ok(out) = serde_json::to_vec(&v) {
-                body = out;
+            None => {
+                obj.remove("reasoning_effort");
+            }
+        },
+        None if !skip_default_effort => {
+            if let Some(level) = info.effort.as_deref() {
+                // 고른 기본값도 모델 집합에 맞춰 보낸다 — max 를 고른 모델이 max 를 안 받으면 high 로
+                if let Some(mapped) = match_effort(level, &info.reasoning) {
+                    obj.insert("reasoning_effort".into(), json!(mapped));
+                }
             }
         }
+        None => {}
     }
-    body
+}
+
+#[cfg(test)]
+fn apply_effort(obj: &mut Map<String, Value>, info: Option<&ModelInfo>) {
+    apply_effort_opts(obj, info, false);
+}
+
+fn apply_router_obj(obj: &mut Map<String, Value>, skip_default_effort: bool) {
+    let model = obj
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_default();
+    let (bare, info) = match resolve_cached(&model) {
+        Some((b, i)) => (b, Some(i)),
+        None => (model.clone(), None),
+    };
+    if bare != model {
+        obj.insert("model".into(), json!(bare));
+    }
+    apply_effort_opts(obj, info.as_ref(), skip_default_effort);
+}
+
+fn adapt_router_body_opts(body: &[u8], skip_default_effort: bool) -> Option<Vec<u8>> {
+    let mut v: Value = serde_json::from_slice(body).ok()?;
+    let obj = v.as_object_mut()?;
+    apply_router_obj(obj, skip_default_effort);
+    serde_json::to_vec(&v).ok()
 }
 
 /// 클라이언트 설정에 적을 base URL: 플래그 > 유닛 파일 > 기본값. 0.0.0.0 은 127.0.0.1 로.
@@ -3271,7 +3517,7 @@ fn provider_tui(home: &Path, base: &str, refresh: bool) {
             return;
         }
     };
-    let rows = agent_rows(home, &base);
+    let mut rows = agent_rows(home, &base);
     let Some(raw) = tty::Raw::enter() else {
         provider_list(home, &base);
         eprintln!("\n(interactive picker needs a terminal)");
@@ -3372,6 +3618,7 @@ fn provider_tui(home: &Path, base: &str, refresh: bool) {
                         // 모든 reasoning level 이 variants 로 들어가 에이전트 안에서 고를 수 있다.
                         let i = list[*sel];
                         let note = apply_and_note(home, &rows, *agent, &models[i], None, &base, key.as_deref());
+                        rows = agent_rows(home, &base);
                         view = View::Agents { sel: *agent, note: Some(note) };
                     }
                     _ => {}
@@ -3454,6 +3701,83 @@ fn cmd_provider(args: &[String]) {
                 }
             }
         }
+        Some("effort") => {
+            // 라우터(OmniRoute·9router)가 reasoning_effort 를 떼고 보내도 쓸 모델 기본값.
+            let model = args.get(1).map(|m| m.trim()).filter(|m| !m.is_empty());
+            let level = args.get(2).map(|l| l.trim());
+            match (model, level) {
+                (Some(m), Some("off")) => {
+                    set_model_effort(m, None);
+                    println!("✓ {} → no default reasoning_effort (upstream default)", m);
+                }
+                (Some(m), Some(l)) => {
+                    if !EFFORT_ORDER.contains(&l) {
+                        eprintln!("✗ unknown level {:?} — one of: {}", l, EFFORT_ORDER.join(", "));
+                        std::process::exit(2);
+                    }
+                    set_model_effort(m, Some(l));
+                    match cached_model(m) {
+                        Some(c) if c.probed && c.reasoning.is_empty() => {
+                            println!(
+                                "✓ {} → {} (model was probed with no reasoning support — requests will omit reasoning_effort)",
+                                m, l
+                            );
+                        }
+                        Some(c) if !c.reasoning.is_empty() => {
+                            if !c.reasoning.iter().any(|x| x == l) {
+                                let to = match_effort(l, &c.reasoning).unwrap_or_else(|| l.to_string());
+                                println!(
+                                    "✓ {} → {} — not in this model's set ({}); requests will be clamped to {}",
+                                    m,
+                                    l,
+                                    c.reasoning.join(", "),
+                                    to
+                                );
+                            } else {
+                                println!("✓ {} → {}", m, l);
+                            }
+                        }
+                        _ => {
+                            println!(
+                                "✓ {} → {} (run `vibe-proxy provider refresh` so unsupported values can be clamped)",
+                                m, l
+                            );
+                        }
+                    }
+                }
+                (Some(m), None) => match cached_model(m) {
+                    Some(c) => println!(
+                        "{}: default {} · supports {}",
+                        m,
+                        c.effort.as_deref().unwrap_or("none"),
+                        if !c.reasoning.is_empty() {
+                            c.reasoning.join(", ")
+                        } else if c.probed {
+                            "none (no reasoning support)".to_string()
+                        } else {
+                            "unknown (run `vibe-proxy provider refresh`)".to_string()
+                        }
+                    ),
+                    None => println!("{} is not in the model cache — run `vibe-proxy provider refresh` first", m),
+                },
+                _ => {
+                    let cache = load_model_cache().map(|c| c.1).unwrap_or_default();
+                    if cache.is_empty() {
+                        println!("no model cache yet — run `vibe-proxy provider refresh`");
+                    } else {
+                        for (id, c) in &cache {
+                            println!(
+                                "  {:<32} {:<8} {}",
+                                id,
+                                c.effort.as_deref().unwrap_or("-"),
+                                c.reasoning.join(",")
+                            );
+                        }
+                        println!("\nset: vibe-proxy provider effort <model> <level>   clear: … <model> off");
+                    }
+                }
+            }
+        }
         Some(id) if AGENTS.iter().any(|a| a.0 == id) => {
             let Some(model) = args.get(1).filter(|m| !m.is_empty()) else {
                 eprintln!("usage: vibe-proxy provider {} <model> [level]   (list: vibe-proxy provider list)", id);
@@ -3526,7 +3850,9 @@ struct RequestHead {
     path: String,
     headers: Vec<(String, String)>,
     content_length: u64,
+    chunked: bool,
     expect_continue: bool,
+    http_10: bool,
     close_after: bool,
 }
 
@@ -3568,6 +3894,9 @@ fn read_head(reader: &mut impl BufRead) -> std::io::Result<Option<RequestHead>> 
     let line = line.trim_end_matches(['\r', '\n']);
     let mut parts = line.splitn(3, ' ');
     let method = parts.next().unwrap_or("").to_string();
+    if method.is_empty() {
+        return Ok(None);
+    }
     let path = parts.next().unwrap_or("/").to_string();
     let version = parts.next().unwrap_or("HTTP/1.1").to_string();
 
@@ -3594,23 +3923,33 @@ fn read_head(reader: &mut impl BufRead) -> std::io::Result<Option<RequestHead>> 
         }
     }
 
-    let content_length = header_get(&headers, "content-length")
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(0);
+    let chunked = header_get(&headers, "transfer-encoding")
+        .map(|v| v.to_ascii_lowercase().contains("chunked"))
+        .unwrap_or(false);
+    let content_length = match header_get(&headers, "content-length") {
+        Some(_) if chunked => 0,
+        Some(v) => v.parse::<u64>().map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid content-length")
+        })?,
+        None => 0,
+    };
     let expect_continue = header_get(&headers, "expect")
         .map(|v| v.eq_ignore_ascii_case("100-continue"))
         .unwrap_or(false);
     let conn_close = header_get(&headers, "connection")
         .map(|v| v.to_ascii_lowercase().contains("close"))
         .unwrap_or(false);
-    let close_after = conn_close || version == "HTTP/1.0";
+    let http_10 = version == "HTTP/1.0";
+    let close_after = conn_close || http_10;
 
     Ok(Some(RequestHead {
         method,
         path,
         headers,
         content_length,
+        chunked,
         expect_continue,
+        http_10,
         close_after,
     }))
 }
@@ -3723,19 +4062,38 @@ fn handle_connection(client: TcpStream, upstream: &str) {
             let _ = writer.flush();
         }
 
-        if head.content_length > BODY_CAP {
-            let _ = writer.write_all(
-                b"HTTP/1.1 413 Payload Too Large\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nbody too large",
-            );
-            return;
-        }
-        let mut body: Vec<u8> = Vec::with_capacity(head.content_length as usize);
-        if head.content_length > 0 {
-            body.resize(head.content_length as usize, 0);
-            if reader.read_exact(&mut body).is_err() {
+        let body: Vec<u8> = if head.chunked {
+            match read_chunked_body(&mut reader, BODY_CAP) {
+                Ok(b) => b,
+                Err(e) if e.to_string() == "too large" => {
+                    let _ = writer.write_all(
+                        b"HTTP/1.1 413 Payload Too Large\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nbody too large",
+                    );
+                    return;
+                }
+                Err(_) => {
+                    let _ = writer.write_all(
+                        b"HTTP/1.1 400 Bad Request\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nmalformed chunked body",
+                    );
+                    return;
+                }
+            }
+        } else {
+            if head.content_length > BODY_CAP {
+                let _ = writer.write_all(
+                    b"HTTP/1.1 413 Payload Too Large\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nbody too large",
+                );
                 return;
             }
-        }
+            let mut body: Vec<u8> = Vec::with_capacity(head.content_length as usize);
+            if head.content_length > 0 {
+                body.resize(head.content_length as usize, 0);
+                if reader.read_exact(&mut body).is_err() {
+                    return;
+                }
+            }
+            body
+        };
 
         let close_after = head.close_after;
         if forward_one(&head, &body, upstream, &mut writer).is_err() {
@@ -3752,25 +4110,69 @@ impl<T: Read + Write + Send> ReadWrite for T {}
 
 static TLS_CONFIG: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
 
-fn connect_upstream(upstream: &str) -> std::io::Result<Box<dyn ReadWrite>> {
-    let (scheme, host_port) = upstream
-        .split_once("://")
-        .map(|(s, r)| (s.to_string(), r.to_string()))
-        .unwrap_or(("https".into(), upstream.to_string()));
-    let (host, port) = match host_port.rsplit_once(':') {
-        Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(443)),
-        None => (host_port.clone(), if scheme == "http" { 80 } else { 443 }),
-    };
+#[derive(Debug, PartialEq, Eq)]
+struct Upstream {
+    scheme: String,
+    tcp_host: String,
+    port: u16,
+    host_header: String,
+    base_path: String,
+}
 
-    let tcp = TcpStream::connect((host.as_str(), port))?;
+fn parse_upstream(upstream: &str) -> std::io::Result<Upstream> {
+    let invalid_in = |m: &str| std::io::Error::new(std::io::ErrorKind::InvalidInput, m);
+    let (scheme, rest) = upstream
+        .split_once("://")
+        .map(|(s, r)| (s.to_ascii_lowercase(), r))
+        .unwrap_or(("https".to_string(), upstream));
+    let (authority, raw_path) = rest
+        .split_once('/')
+        .map(|(a, p)| (a, format!("/{}", p)))
+        .unwrap_or((rest, String::new()));
+    let base_path = raw_path.trim_end_matches('/').to_string();
+    let default_port = if scheme == "http" { 80 } else { 443 };
+    let (tcp_host, port) = if authority.starts_with('[') {
+        let end = authority.find(']').ok_or_else(|| invalid_in("invalid IPv6 upstream"))?;
+        let host = authority[1..end].to_string();
+        let after = &authority[end + 1..];
+        let port = if let Some(p) = after.strip_prefix(':') {
+            p.parse::<u16>().map_err(|_| invalid_in("invalid upstream port"))?
+        } else if after.is_empty() {
+            default_port
+        } else {
+            return Err(invalid_in("invalid IPv6 upstream"));
+        };
+        (host, port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        let port = p.parse::<u16>().map_err(|_| invalid_in("invalid upstream port"))?;
+        (h.to_string(), port)
+    } else {
+        (authority.to_string(), default_port)
+    };
+    if tcp_host.is_empty() {
+        return Err(invalid_in("empty upstream host"));
+    }
+    Ok(Upstream {
+        scheme,
+        tcp_host,
+        port,
+        host_header: authority.to_string(),
+        base_path,
+    })
+}
+
+fn connect_upstream(upstream: &str) -> std::io::Result<Box<dyn ReadWrite>> {
+    let up = parse_upstream(upstream)?;
+
+    let tcp = TcpStream::connect((up.tcp_host.as_str(), up.port))?;
     tcp.set_read_timeout(Some(IO_TIMEOUT))?;
     tcp.set_write_timeout(Some(IO_TIMEOUT))?;
     tcp.set_nodelay(true)?;
 
-    if scheme == "http" {
+    if up.scheme == "http" {
         return Ok(Box::new(tcp));
     }
-    let name = rustls::pki_types::ServerName::try_from(host.as_str().to_string())
+    let name = rustls::pki_types::ServerName::try_from(up.tcp_host)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{}", e)))?;
     let config = TLS_CONFIG
         .get_or_init(|| {
@@ -3943,39 +4345,31 @@ fn vibe_metadata(obj: &Map<String, Value>) -> Map<String, Value> {
     md
 }
 
-/// JSON 객체 본문에 metadata.call_source 를 병합한다.
-/// 표준 JSON만, 유한 float만, i64/u64 정수만 다룬다(원본 사양과 같은 계약).
-fn inject_metadata(body: &[u8]) -> Option<Vec<u8>> {
-    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
-    let mut obj = match value {
-        serde_json::Value::Object(map) => map,
-        _ => return None,
-    };
-    let md = vibe_metadata(&obj);
-    obj.insert("metadata".into(), serde_json::Value::Object(md));
-    serde_json::to_vec(&serde_json::Value::Object(obj)).ok()
-}
-
 /// Mistral 이 chat/completions 에서 422 extra_forbidden 으로 거부하는 OpenAI 전용 최상위 필드.
-/// 엄격한 OpenAI 클라이언트(pi 등)가 기본으로 보내는 것들 — /openai 호환 경로에서 뺀다.
-const OPENAI_ONLY_FIELDS: &[&str] = &["store", "user", "seed", "web_search_options", "safety_identifier"];
+/// 엄격한 OpenAI 클라이언트(pi·OpenAI SDK 등)가 기본으로 보내는 것들 — /openai 호환 경로에서 뺀다.
+const OPENAI_ONLY_FIELDS: &[&str] = &[
+    "store",
+    "user",
+    "seed",
+    "web_search_options",
+    "safety_identifier",
+    "service_tier",
+    "verbosity",
+    "prediction",
+    "modalities",
+    "audio",
+];
 
-/// /openai 호환 경로의 chat/completions 본문 준비: metadata.call_source 주입과
-/// 함께, 업스트림이 금지하는 역주행 필드(model_id·reasoning_content)를 messages
-/// 에서 제거한다. Mistral 은 자기 응답의 model_id / reasoning_content 가 히스토리로
-/// 돌아오면 422 extra_forbidden 로 거부한다(grok CLI 이 그대로 되돌려 보낸다).
-/// 최상위의 OpenAI 전용 필드와 max_completion_tokens(max_tokens 와 함께 못 씀)도 정리한다.
-fn compat_prepare_body(body: &[u8]) -> Option<Vec<u8>> {
-    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
-    let mut obj = match value {
-        serde_json::Value::Object(map) => map,
-        _ => return None,
-    };
+fn apply_compat_obj(obj: &mut Map<String, Value>) {
     if let Some(msgs) = obj.get_mut("messages").and_then(|m| m.as_array_mut()) {
         for m in msgs.iter_mut() {
             if let Some(o) = m.as_object_mut() {
-                o.remove("model_id");
-                o.remove("reasoning_content");
+                for k in ["model_id", "reasoning_content", "refusal", "annotations", "audio"] {
+                    o.remove(k);
+                }
+                if o.get("role").and_then(Value::as_str) == Some("developer") {
+                    o.insert("role".into(), json!("system"));
+                }
             }
         }
     }
@@ -3983,11 +4377,36 @@ fn compat_prepare_body(body: &[u8]) -> Option<Vec<u8>> {
         obj.remove(*k);
     }
     if let Some(v) = obj.remove("max_completion_tokens") {
-        obj.entry("max_tokens").or_insert(v);
+        if !v.is_null() {
+            obj.entry("max_tokens").or_insert(v);
+        }
+    }
+}
+
+fn prepare_chat_body(body: &[u8], compat: bool, apply_router: bool) -> Option<(Vec<u8>, bool)> {
+    let mut obj = match serde_json::from_slice::<Value>(body).ok()? {
+        Value::Object(map) => map,
+        _ => return None,
+    };
+    if compat {
+        apply_compat_obj(&mut obj);
+    }
+    if apply_router {
+        apply_router_obj(&mut obj, false);
     }
     let md = vibe_metadata(&obj);
-    obj.insert("metadata".into(), serde_json::Value::Object(md));
-    serde_json::to_vec(&serde_json::Value::Object(obj)).ok()
+    obj.insert("metadata".into(), Value::Object(md));
+    let stream = obj.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let out = serde_json::to_vec(&Value::Object(obj)).ok()?;
+    Some((out, stream))
+}
+
+/// /openai 호환 경로의 chat/completions 본문 준비: metadata.call_source 주입과
+/// 함께, 업스트림이 금지하는 역주행 필드(model_id·reasoning_content 등)와
+/// OpenAI 전용 필드를 제거하고 role="developer" 를 "system" 으로 바꾼다.
+#[cfg(test)]
+fn compat_prepare_body(body: &[u8]) -> Option<Vec<u8>> {
+    prepare_chat_body(body, true, false).map(|(b, _)| b)
 }
 
 /// 응답 본문 변환기: SSE 는 줄 단위(line/end), 아니면 본문 전체(body).
@@ -4016,22 +4435,47 @@ impl LineTransform for OpenaiTransform {
     }
 }
 
+fn write_framed(w: &mut impl Write, data: &[u8], chunked: bool) -> std::io::Result<()> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    if chunked {
+        write_chunk(w, data)
+    } else {
+        w.write_all(data)
+    }
+}
+
 /// 호환 경로의 응답 릴레이.
 /// SSE 라면 줄 단위로 변환해 흘려보내고, 아니면 본문 전체를 모아 한 번에 변환한다.
-fn compat_relay<R: BufRead>(
+#[cfg(test)]
+fn compat_relay<R: BufRead, W: Write>(
     ureader: &mut R,
     ucl: Option<u64>,
     uchunked: bool,
     sse: bool,
-    writer: &mut TcpStream,
+    writer: &mut W,
     tr: &mut dyn LineTransform,
 ) -> std::io::Result<u64> {
+    compat_relay_framed(ureader, ucl, uchunked, sse, writer, tr, true)
+}
+
+fn compat_relay_framed<R: BufRead, W: Write>(
+    ureader: &mut R,
+    ucl: Option<u64>,
+    uchunked: bool,
+    sse: bool,
+    writer: &mut W,
+    tr: &mut dyn LineTransform,
+    chunked_out: bool,
+) -> std::io::Result<u64> {
+    const PLAIN_CAP: usize = 128 * 1024 * 1024;
     let mut total: u64 = 0;
     let mut buf = vec![0u8; 16384];
     let mut plain: Vec<u8> = Vec::new();
     let mut line: Vec<u8> = Vec::new();
 
-    let mut on_payload = |payload: &[u8], writer: &mut TcpStream| -> std::io::Result<()> {
+    let mut on_payload = |payload: &[u8], writer: &mut W| -> std::io::Result<()> {
         if sse {
             line.extend_from_slice(payload);
             while let Some(pos) = line.iter().position(|&b| b == b'\n') {
@@ -4039,11 +4483,12 @@ fn compat_relay<R: BufRead>(
                 // 변환 결과가 빈 줄(흘려보낸 이벤트 등)이면 쓰지 않는다 —
                 // 빈 청크는 곧 청크 본문의 끝("0\r\n\r\n")이라 응답이 끊긴다
                 let out = tr.line(&l);
-                if !out.is_empty() {
-                    write_chunk(writer, &out)?;
-                }
+                write_framed(writer, &out, chunked_out)?;
             }
         } else {
+            if plain.len().saturating_add(payload.len()) > PLAIN_CAP {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "too large"));
+            }
             plain.extend_from_slice(payload);
         }
         Ok(())
@@ -4062,33 +4507,7 @@ fn compat_relay<R: BufRead>(
             left -= n as u64;
         }
     } else if uchunked {
-        loop {
-            let szline = read_line_capped(ureader, 1024)?;
-            let sz = usize::from_str_radix(
-                szline
-                    .trim_end_matches(['\r', '\n'])
-                    .split(';')
-                    .next()
-                    .unwrap_or("")
-                    .trim(),
-                16,
-            )
-            .unwrap_or(0);
-            if sz == 0 {
-                loop {
-                    let tl = read_line_capped(ureader, 1024)?;
-                    if tl.is_empty() || tl.trim_end_matches(['\r', '\n']).is_empty() {
-                        break;
-                    }
-                }
-                break;
-            }
-            let mut chunk = vec![0u8; sz];
-            ureader.read_exact(&mut chunk)?;
-            on_payload(&chunk, writer)?;
-            total += sz as u64;
-            let _ = read_line_capped(ureader, 16)?;
-        }
+        total = stream_chunked(ureader, None, false, |slice| on_payload(slice, writer))?;
     } else {
         loop {
             let n = ureader.read(&mut buf)?;
@@ -4103,17 +4522,13 @@ fn compat_relay<R: BufRead>(
     if sse {
         if !line.is_empty() {
             let out = tr.line(&line);
-            if !out.is_empty() {
-                write_chunk(writer, &out)?;
-            }
+            write_framed(writer, &out, chunked_out)?;
         }
         let tail = tr.end();
-        if !tail.is_empty() {
-            write_chunk(writer, &tail)?;
-        }
+        write_framed(writer, &tail, chunked_out)?;
     } else if !plain.is_empty() {
         let out = tr.body(&plain);
-        write_chunk(writer, &out)?;
+        write_framed(writer, &out, chunked_out)?;
     }
     Ok(total)
 }
@@ -4144,15 +4559,17 @@ fn flatten_target(target: &mut serde_json::Value) {
                     text.push_str(t);
                 }
             }
-            Some("thinking") => {
-                if let Some(items) = po.get("thinking").and_then(|i| i.as_array()) {
+            Some("thinking") => match po.get("thinking") {
+                Some(Value::String(t)) => thinking.push_str(t),
+                Some(Value::Array(items)) => {
                     for it in items {
                         if let Some(t) = it.get("text").and_then(|t| t.as_str()) {
                             thinking.push_str(t);
                         }
                     }
                 }
-            }
+                _ => {}
+            },
             _ => {}
         }
     }
@@ -4213,11 +4630,7 @@ fn transform_sse_line(line: &[u8]) -> Vec<u8> {
 
 use serde_json::{json, Map, Value};
 
-/// /codex 호환 경로의 /responses 본문 준비. Mistral 의 Responses 엔드포인트는
-/// 클라이언트가 실행하는 function 툴만 받으므로 내장 툴(web_search·namespace 등)은 빼고,
-/// Codex 의 reasoning.effort(xhigh·minimal)는 모델별 허용 집합이 달라 400 이 나므로
-/// 모델 기본값을 쓰도록 뺀다. metadata.call_source 는 주입.
-fn codex_prepare_body(body: &[u8]) -> Option<Vec<u8>> {
+fn codex_prepare_body_with_stream(body: &[u8]) -> Option<(Vec<u8>, bool)> {
     let value: Value = serde_json::from_slice(body).ok()?;
     let mut obj = match value {
         Value::Object(map) => map,
@@ -4231,12 +4644,23 @@ fn codex_prepare_body(body: &[u8]) -> Option<Vec<u8>> {
         }
     }
     // reasoning.effort: 캐시에 이 모델의 지원 집합이 있으면 맞춰 보내고(Codex 의 xhigh 등은
-    // 모델이 거부한다), 모르면 빼서 모델 기본값을 쓰게 한다
+    // 모델이 거부한다), 요청에 없고 provider effort 기본값이 있으면 넣는다.
     let model = obj.get("model").and_then(Value::as_str).unwrap_or("").to_string();
-    let levels: Vec<String> = cached_model(&model).map(|m| m.reasoning).unwrap_or_default();
+    let (bare, info) = match resolve_cached(&model) {
+        Some((b, i)) => (b, Some(i)),
+        None => (model.clone(), None),
+    };
+    if bare != model {
+        obj.insert("model".into(), json!(bare));
+    }
+    let default_effort = info.as_ref().and_then(|m| m.effort.clone());
+    let levels: Vec<String> = info.map(|m| m.reasoning).unwrap_or_default();
     if let Some(r) = obj.get_mut("reasoning").and_then(|r| r.as_object_mut()) {
         let requested = r.get("effort").and_then(Value::as_str).map(str::to_string);
-        let mapped = requested.and_then(|e| match_effort(&e, &levels));
+        let mapped = match requested {
+            Some(e) => match_effort(&e, &levels),
+            None => default_effort.as_deref().and_then(|e| match_effort(e, &levels)),
+        };
         match mapped {
             Some(e) => {
                 r.insert("effort".into(), json!(e));
@@ -4248,10 +4672,23 @@ fn codex_prepare_body(body: &[u8]) -> Option<Vec<u8>> {
         if r.is_empty() {
             obj.remove("reasoning");
         }
+    } else if let Some(mapped) = default_effort.as_deref().and_then(|e| match_effort(e, &levels)) {
+        obj.insert("reasoning".into(), json!({ "effort": mapped }));
     }
     let md = vibe_metadata(&obj);
     obj.insert("metadata".into(), Value::Object(md));
-    serde_json::to_vec(&Value::Object(obj)).ok()
+    let stream = obj.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let out = serde_json::to_vec(&Value::Object(obj)).ok()?;
+    Some((out, stream))
+}
+
+/// /codex 호환 경로의 /responses 본문 준비. Mistral 의 Responses 엔드포인트는
+/// 클라이언트가 실행하는 function 툴만 받으므로 내장 툴(web_search·namespace 등)은 빼고,
+/// Codex 의 reasoning.effort(xhigh·minimal)는 모델별 허용 집합이 달라 400 이 나므로
+/// 모델 기본값을 쓰도록 뺀다. metadata.call_source 는 주입.
+#[cfg(test)]
+fn codex_prepare_body(body: &[u8]) -> Option<Vec<u8>> {
+    codex_prepare_body_with_stream(body).map(|(b, _)| b)
 }
 
 /// 클라이언트가 요청한 모델 이름 가운데 claude-* 를 바꿔 넣을 기본 Mistral 모델.
@@ -4266,6 +4703,8 @@ struct ClaudeReq {
     /// 업스트림으로 보낼 Mistral chat/completions 본문
     upstream: Vec<u8>,
     stream: bool,
+    /// thinking.type=disabled 명시 여부 — true 면 모델 기본 effort 를 덮어쓰지 않는다
+    thinking_disabled: bool,
     /// 클라이언트가 요청한 모델 이름 — 응답에 그대로 되돌린다
     model: String,
     /// streaming message_start 용 입력 토큰 추정치(업스트림 usage 가 오면 대체)
@@ -4463,6 +4902,32 @@ fn anthropic_to_openai(body: &[u8]) -> Option<ClaudeReq> {
             up.insert(k.into(), x.clone());
         }
     }
+    // thinking.type=enabled 의 budget_tokens 또는 output_config.effort → reasoning_effort.
+    // 모델별 허용 집합은 adapt_router_body_opts 가 캐시로 다시 맞춘다.
+    let mut thinking_disabled = false;
+    if let Some(t) = obj.get("thinking").and_then(Value::as_object) {
+        match t.get("type").and_then(Value::as_str) {
+            Some("enabled") => {
+                let budget = t.get("budget_tokens").and_then(Value::as_u64).unwrap_or(0);
+                up.insert("reasoning_effort".into(), json!(effort_from_budget(budget)));
+            }
+            Some("disabled") => {
+                thinking_disabled = true;
+            }
+            _ => {}
+        }
+    }
+    if !thinking_disabled && !up.contains_key("reasoning_effort") {
+        if let Some(e) = obj
+            .get("output_config")
+            .and_then(|oc| oc.get("effort"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            up.insert("reasoning_effort".into(), json!(e));
+        }
+    }
     if let Some(ss) = v.get("stop_sequences").and_then(Value::as_array) {
         let ss: Vec<&str> = ss.iter().filter_map(Value::as_str).collect();
         if !ss.is_empty() {
@@ -4500,15 +4965,17 @@ fn anthropic_to_openai(body: &[u8]) -> Option<ClaudeReq> {
                 }))
             })
             .collect();
-        up.insert("tools".into(), Value::Array(fns));
-        let tc = v.get("tool_choice");
-        let tc = match tc.and_then(|c| vstr(c, "type")) {
-            Some("any") => json!("required"),
-            Some("none") => json!("none"),
-            Some("tool") => json!({ "type": "function", "function": { "name": tc.and_then(|c| vstr(c, "name")).unwrap_or("") } }),
-            _ => json!("auto"),
-        };
-        up.insert("tool_choice".into(), tc);
+        if !fns.is_empty() {
+            up.insert("tools".into(), Value::Array(fns));
+            let tc = v.get("tool_choice");
+            let tc = match tc.and_then(|c| vstr(c, "type")) {
+                Some("any") => json!("required"),
+                Some("none") => json!("none"),
+                Some("tool") => json!({ "type": "function", "function": { "name": tc.and_then(|c| vstr(c, "name")).unwrap_or("") } }),
+                _ => json!("auto"),
+            };
+            up.insert("tool_choice".into(), tc);
+        }
     }
     if stream {
         up.insert("stream".into(), json!(true));
@@ -4520,6 +4987,7 @@ fn anthropic_to_openai(body: &[u8]) -> Option<ClaudeReq> {
     Some(ClaudeReq {
         upstream: serde_json::to_vec(&Value::Object(up)).ok()?,
         stream,
+        thinking_disabled,
         model: requested,
         input_tokens: estimate_input_tokens(obj),
     })
@@ -4552,19 +5020,21 @@ fn content_parts(c: &Value) -> Vec<(&'static str, String)> {
                             out.push(("text", t.to_string()));
                         }
                     }
-                    Some("thinking") => {
-                        let mut s = String::new();
-                        if let Some(items) = p.get("thinking").and_then(Value::as_array) {
+                    Some("thinking") => match p.get("thinking") {
+                        Some(Value::String(t)) if !t.is_empty() => out.push(("thinking", t.clone())),
+                        Some(Value::Array(items)) => {
+                            let mut s = String::new();
                             for it in items {
                                 if let Some(t) = vstr(it, "text") {
                                     s.push_str(t);
                                 }
                             }
+                            if !s.is_empty() {
+                                out.push(("thinking", s));
+                            }
                         }
-                        if !s.is_empty() {
-                            out.push(("thinking", s));
-                        }
-                    }
+                        _ => {}
+                    },
                     _ => {}
                 }
             }
@@ -4629,6 +5099,9 @@ fn openai_to_anthropic(body: &[u8], model: &str) -> Option<Vec<u8>> {
     let choice = v.get("choices")?.as_array()?.first()?;
     let msg = choice.get("message")?;
     let mut content: Vec<Value> = Vec::new();
+    if let Some(rc) = msg.get("reasoning_content").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        push_block(&mut content, "thinking", rc);
+    }
     for (kind, text) in content_parts(msg.get("content").unwrap_or(&Value::Null)) {
         push_block(&mut content, kind, &text);
     }
@@ -4637,13 +5110,16 @@ fn openai_to_anthropic(body: &[u8], model: &str) -> Option<Vec<u8>> {
         for tc in tcs {
             has_tool = true;
             let f = tc.get("function");
+            let input = match f.and_then(|f| f.get("arguments")) {
+                Some(Value::String(a)) => serde_json::from_str::<Value>(a).unwrap_or_else(|_| json!({})),
+                Some(Value::Object(o)) => Value::Object(o.clone()),
+                _ => json!({}),
+            };
             content.push(json!({
                 "type": "tool_use",
                 "id": vstr(tc, "id").unwrap_or("toolu_0"),
                 "name": f.and_then(|f| vstr(f, "name")).unwrap_or(""),
-                "input": f.and_then(|f| vstr(f, "arguments"))
-                    .and_then(|a| serde_json::from_str::<Value>(a).ok())
-                    .unwrap_or_else(|| json!({})),
+                "input": input,
             }));
         }
     }
@@ -4890,6 +5366,15 @@ impl LineTransform for ClaudeStream {
         }
         if let Some(choice) = v.get("choices").and_then(Value::as_array).and_then(|a| a.first()) {
             if let Some(delta) = choice.get("delta") {
+                if let Some(rc) = delta.get("reasoning_content").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    out.extend(self.switch("thinking"));
+                    let index = self.cur.map(|(_, i)| i).unwrap_or(0);
+                    self.out_chars += rc.len();
+                    out.extend(Self::event(
+                        "content_block_delta",
+                        json!({ "type": "content_block_delta", "index": index, "delta": { "type": "thinking_delta", "thinking": rc } }),
+                    ));
+                }
                 if let Some(parts) = delta.get("content").map(content_parts) {
                     for (kind, text) in parts {
                         out.extend(self.switch(kind));
@@ -4953,21 +5438,55 @@ fn anthropic_error_body(status: u16, body: &[u8]) -> Vec<u8> {
         .into_bytes()
 }
 
+fn is_empty_auth(v: &str) -> bool {
+    let t = v.trim();
+    t.is_empty() || t.eq_ignore_ascii_case("bearer")
+}
+
+fn match_prefix(path_only: &str, prefix: &str) -> bool {
+    path_only == prefix
+        || (path_only.len() > prefix.len()
+            && path_only.starts_with(prefix)
+            && path_only.as_bytes()[prefix.len()] == b'/')
+}
+
+fn write_bad_gateway(writer: &mut impl Write, claude: bool, msg: &str) {
+    let body = if claude {
+        anthropic_error_body(502, msg.as_bytes())
+    } else {
+        json!({ "error": { "type": "upstream_error", "message": msg } })
+            .to_string()
+            .into_bytes()
+    };
+    let _ = writer.write_all(
+        format!(
+            "HTTP/1.1 502 Bad Gateway\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        )
+        .as_bytes(),
+    );
+    let _ = writer.write_all(&body);
+    let _ = writer.flush();
+}
+
 /// 길이가 정해진 응답을 한 번에 쓴다(로컬 응답·변환이 끝난 본문·오류 변환용).
 fn write_plain(
-    w: &mut TcpStream,
+    w: &mut impl Write,
     status: u16,
     reason: &str,
     ctype: &str,
     body: &[u8],
+    close: bool,
 ) -> std::io::Result<()> {
+    let conn = if close { "connection: close\r\n" } else { "" };
     w.write_all(
         format!(
-            "HTTP/1.1 {} {}\r\ncontent-type: {}\r\ncontent-length: {}\r\n\r\n",
+            "HTTP/1.1 {} {}\r\ncontent-type: {}\r\ncontent-length: {}\r\n{}\r\n",
             status,
             reason,
             ctype,
-            body.len()
+            body.len(),
+            conn
         )
         .as_bytes(),
     )?;
@@ -4986,11 +5505,11 @@ fn forward_one(
     // 호환 경로: /openai/v1/... · /claude/v1/... → 업스트림엔 /v1/... 로 보낸다.
     // /openai 는 응답의 content 파트 배열을 표준 문자열로 재구성하고,
     // /claude 는 Anthropic Messages API 를 Mistral chat/completions 로 왕역 번역한다.
-    let compat = head.path.starts_with("/openai");
-    let claude = head.path.starts_with("/claude");
-    let codex = head.path.starts_with("/codex");
     let path_only = head.path.split('?').next().unwrap_or(head.path.as_str());
-    let mut up_path: &str = if compat {
+    let compat = match_prefix(path_only, "/openai");
+    let claude = !compat && match_prefix(path_only, "/claude");
+    let codex = !compat && !claude && match_prefix(path_only, "/codex");
+    let stripped: &str = if compat {
         head.path.strip_prefix("/openai").unwrap_or("")
     } else if claude {
         head.path.strip_prefix("/claude").unwrap_or("")
@@ -4999,13 +5518,23 @@ fn forward_one(
     } else {
         head.path.as_str()
     };
+    let rel_path: String = if stripped.is_empty() {
+        "/".to_string()
+    } else if stripped.starts_with('?') {
+        format!("/{}", stripped)
+    } else {
+        stripped.to_string()
+    };
+    let is_probe = header_get(&head.headers, "x-vibe-proxy-probe")
+        .map(|v| v.trim() == "1")
+        .unwrap_or(false);
 
     // /claude: Messages 요청을 번역한다. count_tokens 은 업스트림 호출 없이 로컬 추정으로.
     // 번역할 수 없는 본문은 업스트림 422 로 가기 전에 400 으로 돌려준다.
     let claude_req: Option<ClaudeReq> = if claude && head.method == "POST" {
         if path_only.ends_with("/messages/count_tokens") {
             let out = anthropic_count_tokens(body);
-            write_plain(writer, 200, "OK", "application/json", &out)?;
+            write_plain(writer, 200, "OK", "application/json", &out, head.close_after)?;
             eprintln!(
                 "proxy {} {} -> 200 bytes={} claude=1 count_tokens=1 {:?}ms",
                 head.method,
@@ -5018,10 +5547,10 @@ fn forward_one(
         if path_only.ends_with("/messages") && !body.is_empty() {
             match anthropic_to_openai(body) {
                 Some(mut r) => {
-                    // 캐시에 사용자가 고른 기본 effort 가 있으면 넣는다(Claude Code 는 보낼 수 없다)
-                    let mapped = serde_json::from_slice::<Value>(&r.upstream).ok().and_then(|v| vstr(&v, "model").map(str::to_string));
-                    if let Some(m) = mapped {
-                        r.upstream = with_default_effort(r.upstream, cached_model(&m).as_ref());
+                    // 라우터 접두 제거 + thinking/기본 effort 정규화
+                    // (Claude Code 는 reasoning_effort 를 보낼 수 없다)
+                    if let Some(b) = adapt_router_body_opts(&r.upstream, r.thinking_disabled) {
+                        r.upstream = b;
                     }
                     Some(r)
                 }
@@ -5030,7 +5559,7 @@ fn forward_one(
                         400,
                         b"vibe-proxy could not parse the Anthropic Messages request body",
                     );
-                    write_plain(writer, 400, "Bad Request", "application/json", &out)?;
+                    write_plain(writer, 400, "Bad Request", "application/json", &out, head.close_after)?;
                     eprintln!(
                         "proxy {} {} -> 400 bytes={} claude=1 parse_failed=1 {:?}ms",
                         head.method,
@@ -5047,30 +5576,36 @@ fn forward_one(
     } else {
         None
     };
+    let mut rel_path = rel_path;
     if claude_req.is_some() {
-        up_path = "/v1/chat/completions";
+        rel_path = "/v1/chat/completions".to_string();
     }
 
     // 주입: POST + chat/completions + 비어있지 않은 본문
     // (/openai 호환 경로는 역주행 금지 필드 제거도 같이 한다;
     //  /claude 번역본에는 이미 metadata.call_source 가 들어 있다;
     //  /codex 의 /responses 는 내장 툴 제거 + 주입 — Mistral Responses 엔드포인트용)
-    let prepared_vec = if claude_req.is_none()
+    let prepared_pair: Option<(Vec<u8>, bool)> = if claude_req.is_none()
         && head.method == "POST"
         && !body.is_empty()
-        && (head.path.contains("chat/completions") || (codex && path_only.ends_with("/responses")))
+        && (path_only.ends_with("/chat/completions") || (codex && path_only.ends_with("/responses")))
     {
-        if compat {
-            compat_prepare_body(body)
-        } else if codex {
-            codex_prepare_body(body)
+        if codex {
+            codex_prepare_body_with_stream(body)
         } else {
-            inject_metadata(body)
+            // 프로브 요청(X-Vibe-Proxy-Probe: 1)은 원본 effort 를 그대로 보내 400 검증 응답을 받는다.
+            prepare_chat_body(body, compat, !is_probe)
         }
     } else {
         None
     };
-    let injected = prepared_vec.is_some() || claude_req.is_some();
+    let injected = prepared_pair.is_some() || claude_req.is_some();
+    let send_stream = claude_req
+        .as_ref()
+        .map(|r| r.stream)
+        .or_else(|| prepared_pair.as_ref().map(|p| p.1))
+        .unwrap_or(false);
+    let prepared_vec = prepared_pair.map(|(b, _)| b);
     // metadata 를 넣는 요청만 Vibe CLI 모양(헤더)으로 바꾼다 — 나머지 경로는 그대로 통과
     let vibe_shape = injected;
     let send_body: &[u8] = claude_req
@@ -5078,16 +5613,32 @@ fn forward_one(
         .map(|r| r.upstream.as_slice())
         .unwrap_or_else(|| prepared_vec.as_deref().unwrap_or(body));
 
-    let mut upstream_stream = connect_upstream(upstream)?;
+    let up_info = match parse_upstream(upstream) {
+        Ok(u) => u,
+        Err(e) => {
+            write_bad_gateway(writer, claude, &format!("invalid upstream: {}", e));
+            return Err(e);
+        }
+    };
+    let up_path = if up_info.base_path.is_empty() {
+        rel_path
+    } else {
+        format!("{}{}", up_info.base_path, rel_path)
+    };
 
     let mut req = Vec::with_capacity(1024 + send_body.len());
-    req.extend_from_slice(
-        format!("{} {} HTTP/1.1\r\n", head.method, up_path).as_bytes(),
-    );
+    req.extend_from_slice(format!("{} {} HTTP/1.1\r\n", head.method, up_path).as_bytes());
+    let mut has_auth = false;
     for (k, v) in &head.headers {
         let lower = k.to_ascii_lowercase();
-        if HOP_BY_HOP.contains(&lower.as_str()) {
+        if HOP_BY_HOP.contains(&lower.as_str()) || lower == "x-vibe-proxy-probe" {
             continue;
+        }
+        if lower == "authorization" {
+            if is_empty_auth(v) {
+                continue;
+            }
+            has_auth = true;
         }
         // Anthropic 전용 헤더는 업스트림에 보내지 않는다(x-api-key 는 아래서 Bearer 로 바꾼다)
         if claude && (lower.starts_with("anthropic-") || lower == "x-api-key") {
@@ -5100,18 +5651,21 @@ fn forward_one(
         req.extend_from_slice(format!("{}: {}\r\n", k, v).as_bytes());
     }
     if vibe_shape {
-        let stream = serde_json::from_slice::<Value>(send_body).ok().and_then(|v| v.get("stream").and_then(Value::as_bool)).unwrap_or(false);
         req.extend_from_slice(format!("User-Agent: {}\r\n", vibe_user_agent()).as_bytes());
-        req.extend_from_slice(format!("Accept: {}\r\n", if stream { "text/event-stream" } else { "application/json" }).as_bytes());
+        req.extend_from_slice(
+            format!(
+                "Accept: {}\r\n",
+                if send_stream { "text/event-stream" } else { "application/json" }
+            )
+            .as_bytes(),
+        );
     }
-    // 클라이언트가 자기 키를 안 보냈을 때만 저장된 키를 넣어준다
-    let mut has_auth = head
-        .headers
-        .iter()
-        .any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
     // Anthropic SDK 방식의 x-api-key 를 Bearer 로 옮긴다
     if claude && !has_auth {
-        if let Some(k) = header_get(&head.headers, "x-api-key") {
+        if let Some(k) = header_get(&head.headers, "x-api-key")
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        {
             req.extend_from_slice(format!("Authorization: Bearer {}\r\n", k).as_bytes());
             has_auth = true;
         }
@@ -5127,27 +5681,75 @@ fn forward_one(
     } else {
         false
     };
-    let (_scheme, host_port) = upstream
-        .split_once("://")
-        .map(|(s, r)| (s.to_string(), r.to_string()))
-        .unwrap_or(("https".into(), upstream.to_string()));
-    req.extend_from_slice(format!("Host: {}\r\n", host_port).as_bytes());
-    req.extend_from_slice(format!("Content-Length: {}\r\n", send_body.len()).as_bytes());
+    req.extend_from_slice(format!("Host: {}\r\n", up_info.host_header).as_bytes());
+    if !send_body.is_empty()
+        || matches!(head.method.to_ascii_uppercase().as_str(), "POST" | "PUT" | "PATCH")
+    {
+        req.extend_from_slice(format!("Content-Length: {}\r\n", send_body.len()).as_bytes());
+    }
     req.extend_from_slice(b"Accept-Encoding: identity\r\n");
     req.extend_from_slice(b"Connection: close\r\n");
     req.extend_from_slice(b"\r\n");
     req.extend_from_slice(send_body);
-    upstream_stream.write_all(&req)?;
-    upstream_stream.flush()?;
 
-    // 응답: 상태줄 + 헤더 → 통과, 본문 → 청크 스트리밍
+    let mut upstream_stream = match connect_upstream(upstream) {
+        Ok(s) => s,
+        Err(e) => {
+            write_bad_gateway(writer, claude, &format!("upstream connect failed: {}", e));
+            eprintln!(
+                "proxy {} {} -> 502 error=connect {:?}ms",
+                head.method,
+                head.path,
+                started.elapsed().as_millis()
+            );
+            return Err(e);
+        }
+    };
+    if let Err(e) = upstream_stream.write_all(&req).and_then(|_| upstream_stream.flush()) {
+        write_bad_gateway(writer, claude, &format!("upstream write failed: {}", e));
+        eprintln!(
+            "proxy {} {} -> 502 error=write {:?}ms",
+            head.method,
+            head.path,
+            started.elapsed().as_millis()
+        );
+        return Err(e);
+    }
+
+    // 응답: 상태줄 + 헤더 → 통과, 본문 → 청크 스트리밍(HTTP/1.0 은 raw)
     let mut ureader = BufReader::with_capacity(16384, upstream_stream);
-    let status_line = read_line_capped(&mut ureader, HEAD_CAP)?;
-    let status: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(502);
+    let status_line = match read_line_capped(&mut ureader, HEAD_CAP) {
+        Ok(l) if !l.is_empty() => l,
+        Ok(_) => {
+            let e = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "empty upstream response");
+            write_bad_gateway(writer, claude, "empty upstream response");
+            eprintln!(
+                "proxy {} {} -> 502 error=eof {:?}ms",
+                head.method,
+                head.path,
+                started.elapsed().as_millis()
+            );
+            return Err(e);
+        }
+        Err(e) => {
+            write_bad_gateway(writer, claude, &format!("upstream read failed: {}", e));
+            eprintln!(
+                "proxy {} {} -> 502 error=read {:?}ms",
+                head.method,
+                head.path,
+                started.elapsed().as_millis()
+            );
+            return Err(e);
+        }
+    };
+    let status: u16 = match status_line.split_whitespace().nth(1).and_then(|s| s.parse().ok()) {
+        Some(s) => s,
+        None => {
+            let e = std::io::Error::new(std::io::ErrorKind::InvalidData, "malformed upstream status line");
+            write_bad_gateway(writer, claude, "malformed upstream status line");
+            return Err(e);
+        }
+    };
     let reason = status_line
         .trim_end_matches(['\r', '\n'])
         .splitn(3, ' ')
@@ -5182,13 +5784,50 @@ fn forward_one(
         .map(|v| v.to_ascii_lowercase().contains("text/event-stream"))
         .unwrap_or(false);
 
+    let no_body = head.method.eq_ignore_ascii_case("HEAD")
+        || (100..200).contains(&status)
+        || status == 204
+        || status == 304;
+    if no_body {
+        let mut out = format!("HTTP/1.1 {} {}\r\n", status, reason);
+        for (k, v) in &uheaders {
+            let lower = k.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "transfer-encoding" | "connection" | "keep-alive" | "content-encoding"
+            ) {
+                continue;
+            }
+            out.push_str(&format!("{}: {}\r\n", k, v));
+        }
+        if head.close_after {
+            out.push_str("Connection: close\r\n");
+        }
+        out.push_str("\r\n");
+        writer.write_all(out.as_bytes())?;
+        writer.flush()?;
+        eprintln!(
+            "proxy {} {} -> {} bytes=0 injected={} key={} compat={} claude={} codex={} {:?}ms",
+            head.method,
+            head.path,
+            status,
+            injected as u8,
+            key_injected as u8,
+            compat as u8,
+            claude as u8,
+            codex as u8,
+            started.elapsed().as_millis()
+        );
+        return Ok(());
+    }
+
     // /claude 오류: Anthropic 오류 형식으로 바꿔 길이가 정해진 본문으로 돌려준다
     if claude && status >= 400 {
         let raw = read_body_full(&mut ureader, ucl, uchunked)?;
         let out = anthropic_error_body(status, &raw);
-        write_plain(writer, status, reason, "application/json", &out)?;
+        write_plain(writer, status, reason, "application/json", &out, head.close_after)?;
         eprintln!(
-            "proxy {} {} -> {} bytes={} injected={} key={} compat=0 claude=1 {:?}ms",
+            "proxy {} {} -> {} bytes={} injected={} key={} compat=0 claude=1 codex=0 {:?}ms",
             head.method,
             head.path,
             status,
@@ -5200,6 +5839,7 @@ fn forward_one(
         return Ok(());
     }
 
+    let chunked_out = !head.http_10;
     let mut out = format!("HTTP/1.1 {} {}\r\n", status, reason);
     for (k, v) in &uheaders {
         let lower = k.to_ascii_lowercase();
@@ -5208,20 +5848,42 @@ fn forward_one(
         }
         out.push_str(&format!("{}: {}\r\n", k, v));
     }
-    out.push_str("Transfer-Encoding: chunked\r\n\r\n");
+    if head.close_after {
+        out.push_str("Connection: close\r\n");
+    }
+    if chunked_out {
+        out.push_str("Transfer-Encoding: chunked\r\n");
+    }
+    out.push_str("\r\n");
     writer.write_all(out.as_bytes())?;
 
     let mut total: u64 = 0;
     let mut buf = vec![0u8; 16384];
     if compat {
-        total = compat_relay(&mut ureader, ucl, uchunked, sse, writer, &mut OpenaiTransform)?;
+        total = compat_relay_framed(
+            &mut ureader,
+            ucl,
+            uchunked,
+            sse,
+            writer,
+            &mut OpenaiTransform,
+            chunked_out,
+        )?;
     } else if let Some(cr) = claude_req {
         if cr.stream {
-            total = compat_relay(&mut ureader, ucl, uchunked, true, writer, &mut ClaudeStream::new(&cr))?;
+            total = compat_relay_framed(
+                &mut ureader,
+                ucl,
+                uchunked,
+                true,
+                writer,
+                &mut ClaudeStream::new(&cr),
+                chunked_out,
+            )?;
         } else {
             let raw = read_body_full(&mut ureader, ucl, uchunked)?;
             let out = openai_to_anthropic(&raw, &cr.model).unwrap_or(raw);
-            write_chunk(writer, &out)?;
+            write_framed(writer, &out, chunked_out)?;
             total = out.len() as u64;
         }
     } else if let Some(cl) = ucl {
@@ -5232,53 +5894,31 @@ fn forward_one(
             if n == 0 {
                 break;
             }
-            write_chunk(writer, &buf[..n])?;
+            write_framed(writer, &buf[..n], chunked_out)?;
             total += n as u64;
             left -= n as u64;
         }
     } else if uchunked {
-        loop {
-            let szline = read_line_capped(&mut ureader, 1024)?;
-            let sz = usize::from_str_radix(
-                szline
-                    .trim_end_matches(['\r', '\n'])
-                    .split(';')
-                    .next()
-                    .unwrap_or("")
-                    .trim(),
-                16,
-            )
-            .unwrap_or(0);
-            if sz == 0 {
-                loop {
-                    let tl = read_line_capped(&mut ureader, 1024)?;
-                    if tl.is_empty() || tl.trim_end_matches(['\r', '\n']).is_empty() {
-                        break;
-                    }
-                }
-                break;
-            }
-            let mut chunk = vec![0u8; sz];
-            ureader.read_exact(&mut chunk)?;
-            write_chunk(writer, &chunk)?;
-            total += sz as u64;
-            let _ = read_line_capped(&mut ureader, 16)?;
-        }
+        total = stream_chunked(&mut ureader, None, false, |slice| {
+            write_framed(writer, slice, chunked_out)
+        })?;
     } else {
         loop {
             let n = ureader.read(&mut buf)?;
             if n == 0 {
                 break;
             }
-            write_chunk(writer, &buf[..n])?;
+            write_framed(writer, &buf[..n], chunked_out)?;
             total += n as u64;
         }
     }
-    writer.write_all(b"0\r\n\r\n")?;
+    if chunked_out {
+        writer.write_all(b"0\r\n\r\n")?;
+    }
     writer.flush()?;
 
     eprintln!(
-        "proxy {} {} -> {} bytes={} injected={} key={} compat={} claude={} {:?}ms",
+        "proxy {} {} -> {} bytes={} injected={} key={} compat={} claude={} codex={} {:?}ms",
         head.method,
         head.path,
         status,
@@ -5287,12 +5927,13 @@ fn forward_one(
         key_injected as u8,
         compat as u8,
         claude as u8,
+        codex as u8,
         started.elapsed().as_millis()
     );
     Ok(())
 }
 
-fn write_chunk(w: &mut TcpStream, data: &[u8]) -> std::io::Result<()> {
+fn write_chunk(w: &mut impl Write, data: &[u8]) -> std::io::Result<()> {
     // 빈 청크는 청크 본문의 끝("0\r\n\r\n")이므로 절대 쓰지 않는다
     if data.is_empty() {
         return Ok(());
@@ -5795,6 +6436,269 @@ mod tests {
         let e = parse(anthropic_error_body(400, format!("{{\"message\":\"{}\"}}", long).as_bytes()));
         assert_eq!(e["error"]["message"].as_str().unwrap().chars().count(), 2000);
     }
+
+    // ---- 라우터(OmniRoute·9router) 호환 -------------------------------------
+
+    #[test]
+    fn router_request_fields_survive_the_openai_route() {
+        // 라우터가 보내는 OpenAI 필드: prompt_cache_key, stream_options, metadata
+        let req = json!({
+            "model": "mistral-large-4-0",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "prompt_cache_key": "conv-42",
+            "stream": true,
+            "stream_options": { "include_usage": true },
+            "metadata": { "router": "omniroute" }
+        });
+        let out = compat_prepare_body(req.to_string().as_bytes()).expect("prepares");
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["prompt_cache_key"], "conv-42");
+        assert_eq!(v["stream_options"]["include_usage"], true);
+        assert_eq!(v["metadata"]["call_source"], "vibe_code");
+        assert_eq!(v["metadata"]["router"], "omniroute");
+    }
+
+    #[test]
+    fn router_usage_and_cache_survive_the_openai_route() {
+        // Mistral 은 prompt_tokens 에 캐시 토큰을 포함하고 cached_tokens 로 알려 준다
+        let body = json!({
+            "choices": [{ "index": 0, "message": { "content": [{ "type": "text", "text": "ok" }] }, "finish_reason": "stop" }],
+            "usage": { "prompt_tokens": 1029, "completion_tokens": 30, "prompt_tokens_details": { "cached_tokens": 1024 } }
+        });
+        let out = transform_json_body(body.to_string().as_bytes()).expect("transforms");
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["choices"][0]["message"]["content"], "ok");
+        assert_eq!(v["usage"]["prompt_tokens"], 1029);
+        assert_eq!(v["usage"]["prompt_tokens_details"]["cached_tokens"], 1024);
+
+        // SSE 마지막 usage 청크(choices 가 비어 있다)도 그대로 지나간다
+        let line = format!(
+            "data: {}\n",
+            json!({
+                "choices": [],
+                "usage": { "prompt_tokens": 1029, "completion_tokens": 30, "prompt_tokens_details": { "cached_tokens": 1024 } }
+            })
+        );
+        let out = transform_sse_line(line.as_bytes());
+        let text = String::from_utf8(out).unwrap();
+        let payload = text.trim_start_matches("data: ").trim();
+        let v: Value = serde_json::from_str(payload).unwrap();
+        assert_eq!(v["usage"]["prompt_tokens_details"]["cached_tokens"], 1024);
+        assert_eq!(v["usage"]["prompt_tokens"], 1029);
+    }
+
+    #[test]
+    fn claude_thinking_becomes_reasoning_effort() {
+        let up = upstream(r#"{"model":"claude-sonnet-4-5","max_tokens":10,"thinking":{"type":"enabled","budget_tokens":8000},"messages":[{"role":"user","content":"hi"}]}"#);
+        assert_eq!(up["reasoning_effort"], "medium");
+        // 경계값 4096 은 low
+        let up = upstream(r#"{"model":"claude-sonnet-4-5","max_tokens":10,"thinking":{"type":"enabled","budget_tokens":4096},"messages":[{"role":"user","content":"hi"}]}"#);
+        assert_eq!(up["reasoning_effort"], "low");
+        // output_config.effort 지원
+        let up = upstream(r#"{"model":"claude-sonnet-4-5","max_tokens":10,"output_config":{"effort":"high"},"messages":[{"role":"user","content":"hi"}]}"#);
+        assert_eq!(up["reasoning_effort"], "high");
+        // disabled 는 effort 를 보내지 않는다
+        let req = anthropic(r#"{"model":"claude-sonnet-4-5","max_tokens":10,"thinking":{"type":"disabled"},"output_config":{"effort":"high"},"messages":[{"role":"user","content":"hi"}]}"#);
+        assert!(req.thinking_disabled);
+        let up: Value = serde_json::from_slice(&req.upstream).unwrap();
+        assert!(up.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn compat_prep_normalizes_developer_role_and_strips_extra_fields() {
+        let req = json!({
+            "model": "mistral-large-4-0",
+            "messages": [
+                { "role": "developer", "content": "sys", "annotations": [] },
+                { "role": "assistant", "content": "ok", "refusal": null, "audio": {}, "model_id": "m", "reasoning_content": "r" }
+            ],
+            "service_tier": "auto",
+            "verbosity": "low",
+            "prediction": {},
+            "modalities": ["text"],
+            "audio": {},
+            "max_completion_tokens": null
+        });
+        let out = compat_prepare_body(req.to_string().as_bytes()).unwrap();
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["messages"][0]["role"], "system");
+        assert!(v["messages"][0].get("annotations").is_none());
+        assert!(v["messages"][1].get("refusal").is_none());
+        assert!(v["messages"][1].get("audio").is_none());
+        assert!(v["messages"][1].get("model_id").is_none());
+        assert!(v["messages"][1].get("reasoning_content").is_none());
+        for k in ["service_tier", "verbosity", "prediction", "modalities", "audio", "max_tokens", "max_completion_tokens"] {
+            assert!(v.get(k).is_none(), "{} should be absent", k);
+        }
+    }
+
+    #[test]
+    fn claude_empty_tools_and_reasoning_content_translation() {
+        // 이름 없는 tool 만 있으면 tools/tool_choice 를 아예 넣지 않는다
+        let up = upstream(r#"{"model":"claude","max_tokens":10,"tools":[{"description":"broken"}],"tool_choice":{"type":"any"},"messages":[{"role":"user","content":"hi"}]}"#);
+        assert!(up.get("tools").is_none());
+        assert!(up.get("tool_choice").is_none());
+
+        // 비스트림 reasoning_content + object 형 arguments
+        let out = openai_to_anthropic(
+            br#"{"id":"rc1","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","reasoning_content":"pondering","content":"answer","tool_calls":[{"id":"t1","type":"function","function":{"name":"fn1","arguments":{"k":1}}}]}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#,
+            "claude",
+        )
+        .unwrap();
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["content"][0], json!({"type":"thinking","thinking":"pondering","signature":DUMMY_SIGNATURE}));
+        assert_eq!(v["content"][1], json!({"type":"text","text":"answer"}));
+        assert_eq!(v["content"][2], json!({"type":"tool_use","id":"t1","name":"fn1","input":{"k":1}}));
+
+        // 스트림 reasoning_content 델타
+        let mut st = ClaudeStream::new(&stream_req());
+        let out = run(&mut st, &[
+            chunk(json!({"reasoning_content":"step 1"}), None),
+            chunk(json!({"content":"done"}), Some("stop")),
+            b"data: [DONE]\n".to_vec(),
+        ]);
+        let d = data_of(&out);
+        assert_eq!(d[2]["delta"], json!({"type":"thinking_delta","thinking":"step 1"}));
+        assert_eq!(d[6]["delta"], json!({"type":"text_delta","text":"done"}));
+
+        // 문자열 thinking 파트 평탄화
+        let body = json!({"choices":[{"index":0,"message":{"content":[{"type":"thinking","thinking":"plain think"},{"type":"text","text":"hi"}]}}]});
+        let flat: Value = serde_json::from_slice(&transform_json_body(body.to_string().as_bytes()).unwrap()).unwrap();
+        assert_eq!(flat["choices"][0]["message"]["reasoning_content"], "plain think");
+        assert_eq!(flat["choices"][0]["message"]["content"], "hi");
+    }
+
+    #[test]
+    fn http_chunked_upstream_parse_and_auth_helpers() {
+        let raw = b"5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: 1\r\n\r\n";
+        let mut cur = Cursor::new(&raw[..]);
+        assert_eq!(read_chunked_body(&mut cur, 1024).unwrap(), b"hello world");
+
+        let mut small = Cursor::new(&raw[..]);
+        assert!(read_chunked_body(&mut small, 8).is_err());
+
+        let mut bad = Cursor::new(&b"zzzz\r\nhi\r\n0\r\n\r\n"[..]);
+        assert!(read_chunked_body(&mut bad, 1024).is_err());
+
+        let u1 = parse_upstream("http://[::1]:8788/api/v1/").unwrap();
+        assert_eq!((u1.scheme.as_str(), u1.tcp_host.as_str(), u1.port, u1.host_header.as_str(), u1.base_path.as_str()), ("http", "::1", 8788, "[::1]:8788", "/api/v1"));
+        let u2 = parse_upstream("https://[::1]").unwrap();
+        assert_eq!((u2.scheme.as_str(), u2.tcp_host.as_str(), u2.port, u2.base_path.as_str()), ("https", "::1", 443, ""));
+        let u3 = parse_upstream("https://api.mistral.ai").unwrap();
+        assert_eq!((u3.tcp_host.as_str(), u3.port), ("api.mistral.ai", 443));
+
+        assert!(is_empty_auth(""));
+        assert!(is_empty_auth("   "));
+        assert!(is_empty_auth("Bearer"));
+        assert!(is_empty_auth("bearer  "));
+        assert!(!is_empty_auth("Bearer sk-123"));
+        assert!(!match_prefix("/openai-foo/v1", "/openai"));
+        assert!(match_prefix("/openai/v1/models", "/openai"));
+        assert!(match_prefix("/openai", "/openai"));
+    }
+
+    #[test]
+    fn proxy_loopback_chunked_head_probe_and_502() {
+        // 가짜 업스트림 서버: 받은 요청 줄/헤더/본문을 기록해 검증한다
+        let up_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        let up_url = format!("http://127.0.0.1:{}", up_addr.port());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<(String, Vec<(String, String)>, Vec<u8>)>::new()));
+        let seen_srv = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for s in up_listener.incoming().flatten() {
+                let mut br = BufReader::new(s);
+                let head = match read_head(&mut br) {
+                    Ok(Some(h)) => h,
+                    _ => continue,
+                };
+                let mut req_body = vec![0u8; head.content_length as usize];
+                if head.content_length > 0 {
+                    let _ = br.read_exact(&mut req_body);
+                }
+                let path = head.path.clone();
+                let method = head.method.clone();
+                seen_srv.lock().unwrap().push((format!("{} {}", method, path), head.headers, req_body));
+                let mut w = br.into_inner();
+                if method == "HEAD" {
+                    let _ = w.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 42\r\nconnection: close\r\n\r\n");
+                } else {
+                    let resp = br#"{"choices":[{"index":0,"message":{"content":[{"type":"text","text":"ok"}]},"finish_reason":"stop"}]}"#;
+                    let _ = w.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", resp.len()).as_bytes());
+                    let _ = w.write_all(resp);
+                }
+            }
+        });
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let up_for_proxy = up_url.clone();
+        std::thread::spawn(move || {
+            for s in proxy_listener.incoming().flatten() {
+                let u = up_for_proxy.clone();
+                std::thread::spawn(move || handle_connection(s, &u));
+            }
+        });
+
+        // 1. Chunked POST + X-Vibe-Proxy-Probe: 1 (스트립되어야 함)
+        {
+            let mut c = TcpStream::connect(proxy_addr).unwrap();
+            let json_body = br#"{"model":"mistral-large-4-0","reasoning_effort":"xhigh","messages":[{"role":"user","content":"hi"}]}"#;
+            let req = format!(
+                "POST /openai/v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer k1\r\nX-Vibe-Proxy-Probe: 1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                json_body.len(),
+                std::str::from_utf8(json_body).unwrap()
+            );
+            c.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            c.read_to_string(&mut resp).unwrap();
+            assert!(resp.starts_with("HTTP/1.1 200 OK"), "{}", resp);
+            assert!(resp.contains("\"content\":\"ok\""), "{}", resp);
+        }
+
+        // 2. HEAD 요청은 Transfer-Encoding: chunked 없이 Content-Length 를 유지해야 함
+        {
+            let mut c = TcpStream::connect(proxy_addr).unwrap();
+            c.write_all(b"HEAD /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer k1\r\nConnection: close\r\n\r\n").unwrap();
+            let mut resp = String::new();
+            c.read_to_string(&mut resp).unwrap();
+            assert!(resp.starts_with("HTTP/1.1 200 OK"), "{}", resp);
+            assert!(resp.to_ascii_lowercase().contains("content-length: 42"), "{}", resp);
+            assert!(!resp.to_ascii_lowercase().contains("transfer-encoding: chunked"), "{}", resp);
+        }
+
+        let recorded = seen.lock().unwrap();
+        assert_eq!(recorded[0].0, "POST /v1/chat/completions");
+        assert!(!recorded[0].1.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-vibe-proxy-probe")));
+        let up_v: Value = serde_json::from_slice(&recorded[0].2).unwrap();
+        assert_eq!(up_v["reasoning_effort"], "xhigh");
+        assert_eq!(up_v["metadata"]["call_source"], "vibe_code");
+        assert_eq!(recorded[1].0, "HEAD /v1/models");
+
+        // 3. 닫힌 업스트림 포트는 502 Bad Gateway 반환
+        let dead = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = dead.local_addr().unwrap().port();
+        drop(dead);
+        let p2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let p2_addr = p2.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((s, _)) = p2.accept() {
+                handle_connection(s, &format!("http://127.0.0.1:{}", dead_port));
+            }
+        });
+        let mut c = TcpStream::connect(p2_addr).unwrap();
+        let body = br#"{"model":"claude","messages":[{"role":"user","content":"hi"}]}"#;
+        let req = format!(
+            "POST /claude/v1/messages HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer k1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        c.write_all(req.as_bytes()).unwrap();
+        c.write_all(body).unwrap();
+        let mut resp = String::new();
+        c.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 502 Bad Gateway"), "{}", resp);
+        assert!(resp.contains("\"type\":\"error\""), "{}", resp);
+    }
 }
 
 #[cfg(test)]
@@ -5859,11 +6763,13 @@ mod provider_tests {
 
     #[test]
     fn efforts_are_parsed_from_probe_messages() {
-        assert_eq!(parse_efforts("reasoning_effort xhigh is not supported for this model, supported values: [<ReasoningEffort.high: 'high'>, <ReasoningEffort.low: 'low'>, <ReasoningEffort.none: 'none'>]"), ["none", "low", "high"]);
-        assert_eq!(parse_efforts("reasoning_effort='xhigh' is not supported for this model. Must be one of (<ReasoningEffort.none: 'none'>, <ReasoningEffort.high: 'high'>)"), ["none", "high"]);
-        assert_eq!(parse_efforts("reasoning_effort 'xhigh' is not supported for this model; supported values: ['low', 'high', 'max']"), ["low", "high", "max"]);
-        assert!(parse_efforts("reasoning_effort is not enabled for this model").is_empty());
-        assert!(parse_efforts("Input should be 'none', 'minimal', 'low', 'medium', 'high', 'xhigh' or 'max'").len() == 6); // 전체 enum(필터 없이)도 정규 순서
+        assert_eq!(parse_efforts("reasoning_effort xhigh is not supported for this model, supported values: [<ReasoningEffort.high: 'high'>, <ReasoningEffort.low: 'low'>, <ReasoningEffort.none: 'none'>]", "xhigh"), ["none", "low", "high"]);
+        assert_eq!(parse_efforts("reasoning_effort='xhigh' is not supported for this model. Must be one of (<ReasoningEffort.none: 'none'>, <ReasoningEffort.high: 'high'>)", "xhigh"), ["none", "high"]);
+        assert_eq!(parse_efforts("reasoning_effort 'xhigh' is not supported for this model; supported values: ['low', 'high', 'max']", "xhigh"), ["low", "high", "max"]);
+        // max 를 물었을 때는 xhigh 도 지원 값이다 — 요청값 max 만 뺀다
+        assert_eq!(parse_efforts("reasoning_effort 'max' is not supported; supported values: ['low', 'high', 'xhigh']", "max"), ["low", "high", "xhigh"]);
+        assert!(parse_efforts("reasoning_effort is not enabled for this model", "xhigh").is_empty());
+        assert!(parse_efforts("Input should be 'none', 'minimal', 'low', 'medium', 'high', 'xhigh' or 'max'", "xhigh").len() == 6); // 전체 enum(필터 없이)도 정규 순서
     }
 
     #[test]
@@ -5893,20 +6799,56 @@ mod provider_tests {
     }
 
     #[test]
-    fn default_effort_is_injected_only_when_valid() {
-        let mut m = info("m");
-        m.effort = Some("high".into());
-        let out = with_default_effort(br#"{"model":"m","messages":[]}"#.to_vec(), Some(&m));
-        assert_eq!(out, br#"{"model":"m","messages":[],"reasoning_effort":"high"}"#);
-        // 클라이언트가 이미 정했으면 건드리지 않는다
-        let out = with_default_effort(br#"{"model":"m","reasoning_effort":"low"}"#.to_vec(), Some(&m));
-        assert_eq!(out, br#"{"model":"m","reasoning_effort":"low"}"#);
-        // 고른 level 이 지원 집합에 없거나, level 이 없으면 그대로
+    fn router_prefix_and_effort_are_normalized() {
+        let known = |m: &str| m == "mistral-large-4-0";
+        assert_eq!(bare_model("vibe/mistral-large-4-0", known), "mistral-large-4-0");
+        assert_eq!(bare_model("a/b/mistral-large-4-0", known), "mistral-large-4-0");
+        assert_eq!(bare_model("mistral-large-4-0", known), "mistral-large-4-0");
+        assert_eq!(bare_model("vibe/unknown", known), "vibe/unknown");
+
+        let mut m = info("mistral-large-4-0");
+        m.reasoning = vec!["low".into(), "medium".into(), "high".into()];
+        let obj = |body: Value| serde_json::from_value::<Map<String, Value>>(body).unwrap();
+
+        // 라우터가 보낸 값이 지원하지 않는 값이면 가장 가까운 아래로
+        let mut o = obj(json!({"model":"m","reasoning_effort":"xhigh"}));
+        apply_effort(&mut o, Some(&m));
+        assert_eq!(o["reasoning_effort"].as_str(), Some("high"));
+
+        // 지원하면 그대로
+        let mut o = obj(json!({"model":"m","reasoning_effort":"low"}));
+        apply_effort(&mut o, Some(&m));
+        assert_eq!(o["reasoning_effort"].as_str(), Some("low"));
+
+        // 없으면 provider 로 고른 기본값
+        m.effort = Some("medium".into());
+        let mut o = obj(json!({"model":"m"}));
+        apply_effort(&mut o, Some(&m));
+        assert_eq!(o["reasoning_effort"].as_str(), Some("medium"));
+
+        // 고른 기본값이 지원 집합 밖이면(예: max) 가까운 아래로 — 요청값과 같은 규칙
         m.effort = Some("max".into());
-        assert_eq!(with_default_effort(b"{}".to_vec(), Some(&m)), b"{}".to_vec());
-        m.effort = None;
-        assert_eq!(with_default_effort(b"{}".to_vec(), Some(&m)), b"{}".to_vec());
-        assert_eq!(with_default_effort(b"{}".to_vec(), None), b"{}".to_vec());
+        let mut o = obj(json!({"model":"m"}));
+        apply_effort(&mut o, Some(&m));
+        assert_eq!(o["reasoning_effort"].as_str(), Some("high"));
+
+        // 프로브 전(지원 집합 모름)에는 손대지 않는다
+        let mut unknown = info("m");
+        unknown.reasoning.clear();
+        unknown.probed = false;
+        let mut o = obj(json!({"reasoning_effort":"xhigh"}));
+        apply_effort(&mut o, Some(&unknown));
+        assert_eq!(o["reasoning_effort"].as_str(), Some("xhigh"));
+
+        // 추론이 없다고 프로브된 모델에서는 뺀다
+        unknown.probed = true;
+        apply_effort(&mut o, Some(&unknown));
+        assert!(o.get("reasoning_effort").is_none());
+
+        assert_eq!(effort_from_budget(2048), "low");
+        assert_eq!(effort_from_budget(8000), "medium");
+        assert_eq!(effort_from_budget(31999), "high");
+        assert_eq!(effort_from_budget(63999), "max");
     }
 
     #[test]
@@ -6582,5 +7524,75 @@ mod provider_tests {
         assert_eq!(clip_line("ok", 100), "ok");
         assert_eq!(timestamp().len(), 16);
         assert!(timestamp().ends_with('Z'));
+    }
+
+    #[test]
+    fn probe_classification_distinguishes_errors_from_no_reasoning() {
+        assert_eq!(classify_first_probe(400, "reasoning_effort is not enabled for this model"), Some(Vec::new()));
+        assert_eq!(classify_first_probe(400, "invalid model id"), None);
+        assert_eq!(classify_first_probe(429, "rate limit exceeded"), None);
+        assert_eq!(classify_first_probe(500, "internal server error"), None);
+        assert_eq!(classify_second_probe(200, "").unwrap().len(), EFFORT_ORDER.len());
+        assert_eq!(classify_second_probe(400, "reasoning_effort 'max' unsupported"), Some(vec!["xhigh".to_string()]));
+        assert_eq!(classify_second_probe(502, "bad gateway"), None);
+    }
+
+    #[test]
+    fn dsh_existing_models_after_other_provider_and_dsh_set_default_eof() {
+        let patch = "- id: llm-pi-ai\n  config:\n    providers:\n      zai:\n        models:\n          - id: glm\n      vibe-proxy:\n        api: openai-completions\n        models:\n          - id: mistral-large-4-0\n            name: mistral-large-4-0 (vibe-proxy)\n          - id: mistral-medium-latest\n            name: mistral-medium-latest (vibe-proxy)\n- id: agent-default-model\n  config:\n    provider: vibe-proxy\n    model: mistral-medium-latest\n    reasoningEffort: high\n";
+        let existing = dsh_existing_models(patch);
+        assert_eq!(existing.len(), 2);
+        assert!(existing[0].contains("mistral-large-4-0"));
+        assert!(existing[1].contains("mistral-medium-latest"));
+
+        // 제거 및 재삽입 시 범위 이탈/중복 없이 동작
+        let cleared = dsh_set_default(patch, None, None, None).unwrap();
+        assert!(!cleared.contains("    provider:") && !cleared.contains("    model:") && !cleared.contains("    reasoningEffort:"));
+        let reinserted = dsh_set_default(&cleared, Some("zai"), Some("glm"), Some("low")).unwrap();
+        assert!(reinserted.contains("    provider: zai\n") && reinserted.contains("    model: glm\n") && reinserted.contains("    reasoningEffort: low\n"));
+    }
+
+    #[test]
+    fn cached_model_invalidates_across_xdg_and_resolve_prefers_exact_match() {
+        let home1 = tmp_home("cache1");
+        let home2 = tmp_home("cache2");
+        with_xdg(&home1, || {
+            let mut map = std::collections::BTreeMap::new();
+            let mut m = info("mistral-large-4-0");
+            m.effort = Some("high".into());
+            map.insert("mistral-large-4-0".to_string(), m);
+            let mut slash_m = info("org/custom-model");
+            slash_m.effort = Some("low".into());
+            map.insert("org/custom-model".to_string(), slash_m);
+            let mut sub_m = info("custom-model");
+            sub_m.effort = Some("medium".into());
+            map.insert("custom-model".to_string(), sub_m);
+            save_model_cache(now_secs(), &map).unwrap();
+
+            assert_eq!(cached_model("mistral-large-4-0").unwrap().effort.as_deref(), Some("high"));
+            // 전체 id 가 캐시에 있으면 prefix/model 로 깎지 않는다
+            let (resolved, res_info) = resolve_cached("org/custom-model").unwrap();
+            assert_eq!(resolved, "org/custom-model");
+            assert_eq!(res_info.effort.as_deref(), Some("low"));
+            // 없는 prefix 만 벗긴다
+            let (resolved2, _) = resolve_cached("vibe/mistral-large-4-0").unwrap();
+            assert_eq!(resolved2, "mistral-large-4-0");
+
+            // /codex 도 캐시된 기본 effort 를 쓴다
+            let codex_out = codex_prepare_body(br#"{"model":"vibe/mistral-large-4-0","input":[]}"#).unwrap();
+            let cv: Value = serde_json::from_slice(&codex_out).unwrap();
+            assert_eq!(cv["model"], "mistral-large-4-0");
+            assert_eq!(cv["reasoning"]["effort"], "high");
+
+            // 같은 초 안에 수정해도 파일 크기가 달라지면 캐시 무효화
+            set_model_effort("mistral-large-4-0", Some("medium"));
+            assert_eq!(cached_model("mistral-large-4-0").unwrap().effort.as_deref(), Some("medium"));
+        });
+        with_xdg(&home2, || {
+            // 다른 XDG_CONFIG_HOME 에서는 이전 캐시가 보이지 않아야 함
+            assert!(cached_model("mistral-large-4-0").is_none());
+        });
+        std::fs::remove_dir_all(&home1).ok();
+        std::fs::remove_dir_all(&home2).ok();
     }
 }
