@@ -4,7 +4,7 @@
 # Skip `login` to have every client send its own Authorization header.
 services:
   vibe-proxy:
-    image: ghcr.io/pinion05/vibe-proxy:latest
+    image: ghcr.io/aaxyat/vibe-proxy:latest
     build: .
     restart: unless-stopped
     ports:

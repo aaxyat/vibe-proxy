@@ -3,13 +3,13 @@
 # also installs the systemd service, then asks for your Mistral Vibe API key.
 # One command:
 #
-#   curl -sSf https://raw.githubusercontent.com/pinion05/vibe-proxy/main/install.sh | bash
+#   curl -sSf https://raw.githubusercontent.com/aaxyat/vibe-proxy/main/install.sh | bash
 #
 # Extra args are passed to `vibe-proxy install` (Linux), e.g.:
 #   curl -sSf …/install.sh | bash -s -- --host 0.0.0.0
 set -euo pipefail
 
-REPO="pinion05/vibe-proxy"
+REPO="aaxyat/vibe-proxy"
 BIN_DIR="${HOME}/.local/bin"
 BIN="${BIN_DIR}/vibe-proxy"
 

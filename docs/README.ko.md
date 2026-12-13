@@ -8,7 +8,7 @@ Mistral Vibe 요금제(Pro / Education / Team)에는 **월 $15 API 크레딧**�
 
 ```bash
 # 1) 설치 (Linux: systemd 사용자 서비스로 등록 / macOS: 터미널에서 직접 실행)
-curl -sSf https://raw.githubusercontent.com/pinion05/vibe-proxy/main/install.sh | bash
+curl -sSf https://raw.githubusercontent.com/aaxyat/vibe-proxy/main/install.sh | bash
 
 # 2) Vibe API 키 저장 (chat.mistral.ai/code/extensions 에서 발급)
 #    macOS 에는 systemd 가 없어 서비스 등록을 건너뛴다 — 이후 터미널에서

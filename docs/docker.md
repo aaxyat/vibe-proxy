@@ -1,6 +1,6 @@
 # Running vibe-proxy in a container
 
-Multi-arch images (`linux/amd64`, `linux/arm64`) are published to `ghcr.io/pinion05/vibe-proxy`: `latest`, `X.Y.Z` and `X.Y` from releases, `edge` from `main`. Each image is about 5 MB — a static musl binary on [distroless](https://github.com/GoogleContainerTools/distroless) `static-debian13`, running as a non-root user (uid 65532), with no shell inside.
+Multi-arch images (`linux/amd64`, `linux/arm64`) are published to `ghcr.io/aaxyat/vibe-proxy`: `latest`, `X.Y.Z` and `X.Y` from releases, `edge` from `main`. Each image is about 5 MB — a static musl binary on [distroless](https://github.com/GoogleContainerTools/distroless) `static-debian13`, running as a non-root user (uid 65532), with no shell inside.
 
 ## Store the key, then start
 
@@ -10,18 +10,18 @@ The image keeps its state under `/config`: the key that `login` writes, and the 
 docker volume create vibe-proxy-config
 
 docker run --rm -it -v vibe-proxy-config:/config \
-  ghcr.io/pinion05/vibe-proxy:latest login
+  ghcr.io/aaxyat/vibe-proxy:latest login
 
 docker run -d --name vibe-proxy --restart unless-stopped \
   -p 127.0.0.1:8788:8788 -v vibe-proxy-config:/config \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
-  ghcr.io/pinion05/vibe-proxy:latest
+  ghcr.io/aaxyat/vibe-proxy:latest
 ```
 
 Or with the bundled [`compose.yaml`](../compose.yaml), which applies the same hardening with a named volume:
 
 ```bash
-docker pull ghcr.io/pinion05/vibe-proxy:latest   # without it, compose builds the image itself
+docker pull ghcr.io/aaxyat/vibe-proxy:latest   # without it, compose builds the image itself
 docker compose run --rm vibe-proxy login          # once
 docker compose up -d
 ```

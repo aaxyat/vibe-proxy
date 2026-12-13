@@ -19,9 +19,9 @@ import re
 import sys
 import urllib.request
 
-REPO = os.environ.get("GITHUB_REPOSITORY", "pinion05/vibe-proxy")
+REPO = os.environ.get("GITHUB_REPOSITORY", "aaxyat/vibe-proxy")
 TOKEN = os.environ.get("GITHUB_TOKEN")
-BASELINE = 146
+BASELINE = 0
 STATE_PATH = "assets/downloads-state.json"
 SVG_PATH = "assets/downloads.svg"
 LABEL = "downloads"

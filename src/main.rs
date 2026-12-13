@@ -62,7 +62,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const REPO: &str = "pinion05/vibe-proxy";
+const REPO: &str = "aaxyat/vibe-proxy";
 const HEAD_CAP: usize = 64 * 1024;
 const BODY_CAP: u64 = 64 * 1024 * 1024;
 const STACK_SIZE: usize = 256 * 1024;

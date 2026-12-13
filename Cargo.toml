@@ -4,6 +4,7 @@ version = "0.2.1"
 edition = "2021"
 description = "Route Mistral API usage to your Vibe & Studio monthly quota — a 0.4 MB RSS local proxy"
 license = "MIT"
+repository = "https://github.com/aaxyat/vibe-proxy"
 
 [dependencies]
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

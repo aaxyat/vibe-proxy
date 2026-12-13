@@ -6,8 +6,8 @@
 
 **Route your Mistral API usage to the $150/mo Vibe & Studio quota — with a 0.4 MB local proxy.**
 
-[![release](https://img.shields.io/github/v/release/pinion05/vibe-proxy?style=flat-square&color=FF7000)](https://github.com/pinion05/vibe-proxy/releases)
-[![downloads](assets/downloads.svg)](https://github.com/pinion05/vibe-proxy/releases)
+[![release](https://img.shields.io/github/v/release/aaxyat/vibe-proxy?style=flat-square&color=FF7000)](https://github.com/aaxyat/vibe-proxy/releases)
+[![downloads](assets/downloads.svg)](https://github.com/aaxyat/vibe-proxy/releases)
 [![license](https://img.shields.io/badge/license-MIT-black?style=flat-square)](LICENSE)
 [![memory](https://img.shields.io/badge/idle_memory-0.4_MB-2EA043?style=flat-square)](#built-tiny-on-purpose)
 
@@ -35,7 +35,7 @@ Point your own tools — OpenCode, agents, scripts — at `api.mistral.ai` and e
 ```bash
 # downloads the binary, asks for your Mistral Vibe API key,
 # and on Linux installs a systemd user service
-curl -sSf https://raw.githubusercontent.com/pinion05/vibe-proxy/main/install.sh | bash
+curl -sSf https://raw.githubusercontent.com/aaxyat/vibe-proxy/main/install.sh | bash
 ```
 
 Get a key at [chat.mistral.ai/code/extensions](https://chat.mistral.ai/code/extensions) → **Vibe API 키** → **API 키 생성** (any plan works: Free, Pro, Education, Team); the installer prompts for it, or set it later with `vibe-proxy login`. macOS has no systemd — the installer skips the service, so start the proxy with `vibe-proxy run` in a terminal.
@@ -74,10 +74,10 @@ claude
 
 ## Docker
 
-Multi-arch images (`linux/amd64`, `linux/arm64`) are published to `ghcr.io/pinion05/vibe-proxy` — `latest`, `X.Y.Z` and `X.Y` from releases, `edge` from `main`. Each is about 5 MB: a static binary on [distroless](https://github.com/GoogleContainerTools/distroless), non-root, no shell inside.
+Multi-arch images (`linux/amd64`, `linux/arm64`) are published to `ghcr.io/aaxyat/vibe-proxy` — `latest`, `X.Y.Z` and `X.Y` from releases, `edge` from `main`. Each is about 5 MB: a static binary on [distroless](https://github.com/GoogleContainerTools/distroless), non-root, no shell inside.
 
 ```bash
-git clone https://github.com/pinion05/vibe-proxy && cd vibe-proxy
+git clone https://github.com/aaxyat/vibe-proxy && cd vibe-proxy
 docker compose run --rm vibe-proxy login   # once — the key lands in the volume
 docker compose up -d                       # listens on 127.0.0.1:8788
 ```

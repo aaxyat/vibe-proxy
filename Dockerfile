@@ -54,7 +54,7 @@ FROM gcr.io/distroless/static-debian13:nonroot AS runtime
 
 LABEL org.opencontainers.image.title="vibe-proxy" \
       org.opencontainers.image.description="Route Mistral API usage to your Vibe & Studio monthly quota" \
-      org.opencontainers.image.source="https://github.com/pinion05/vibe-proxy" \
+      org.opencontainers.image.source="https://github.com/aaxyat/vibe-proxy" \
       org.opencontainers.image.licenses="MIT"
 
 COPY --from=build --chmod=0555 /vibe-proxy /usr/local/bin/vibe-proxy
